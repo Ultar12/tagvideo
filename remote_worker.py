@@ -50,18 +50,18 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         render_scene_clip(
             scene={"duration": duration, "pace": options.get("pace", pace), "action": action},
             asset_path=str(image), out_clip=str(clip),
-            width=int(options.get("width", 1920)), height=int(options.get("height", 1080)), fps=fps,
+            width=int(options.get("width", 3840)), height=int(options.get("height", 2160)), fps=fps,
         )
         clips.append(str(clip))
     silent = stitch_clips_chunked(
-        clips, str(job_dir), width=int(options.get("width", 1920)),
-        height=int(options.get("height", 1080)), fps=fps,
+        clips, str(job_dir), width=int(options.get("width", 3840)),
+        height=int(options.get("height", 2160)), fps=fps,
     )
     audio_name = files.get("audio")
     if audio_name:
         finalize_youtube_video(silent, str(job_dir / audio_name), str(job_dir / "missing.ass"), str(output), burn_subtitles=False)
     else:
-        shutil.copyfile(silent, output)
+        finalize_youtube_video(silent, None, str(job_dir / "missing.ass"), str(output), burn_subtitles=False)
     return output
 
 
@@ -72,14 +72,17 @@ def upscale_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     if is_image:
         run_ffmpeg([
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-            "-vf", "scale=3840:2160:force_original_aspect_ratio=decrease:flags=lanczos,pad=3840:2160:(ow-iw)/2:(oh-ih)/2:color=black",
+            "-vf", "scale=3840:2160:force_original_aspect_ratio=decrease:flags=lanczos,pad=3840:2160:(ow-iw)/2:(oh-ih)/2:color=black,unsharp=5:5:0.35:5:5:0",
             "-frames:v", "1", "-q:v", "2", str(output),
         ])
     else:
         run_ffmpeg([
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-            "-vf", "scale=3840:2160:force_original_aspect_ratio=decrease:flags=lanczos,pad=3840:2160:(ow-iw)/2:(oh-ih)/2:color=black",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-c:a", "copy", "-movflags", "+faststart", str(output),
+            "-vf", "scale=3840:2160:force_original_aspect_ratio=decrease:flags=lanczos,pad=3840:2160:(ow-iw)/2:(oh-ih)/2:color=black,unsharp=5:5:0.35:5:5:0,format=yuv420p",
+            "-map", "0:v:0", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-profile:v", "high", "-pix_fmt", "yuv420p",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+            "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-movflags", "+faststart", str(output),
         ])
     return output
 
@@ -92,7 +95,7 @@ def edit_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", str(start), "-i", str(source)]
     if duration is not None:
         command += ["-t", str(max(0.1, float(duration)))]
-    command += ["-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,format=yuv420p", "-c:v", "libx264", "-crf", "20", "-preset", "fast", "-c:a", "aac", "-movflags", "+faststart", str(output)]
+    command += ["-vf", "scale=3840:2160:force_original_aspect_ratio=decrease,pad=3840:2160:(ow-iw)/2:(oh-ih)/2,format=yuv420p", "-c:v", "libx264", "-crf", "18", "-preset", "fast", "-profile:v", "high", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-movflags", "+faststart", str(output)]
     run_ffmpeg(command)
     return output
 

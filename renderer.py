@@ -29,8 +29,8 @@ def render_scene_clip(
     scene: dict,
     asset_path: str,
     out_clip: str,
-    width: int = 1920,
-    height: int = 1080,
+    width: int = 3840,
+    height: int = 2160,
     fps: int = 30,
 ):
     duration = scene["duration"]
@@ -104,8 +104,8 @@ def _stitch_single_batch(
     clips: list[str],
     out_batch: str,
     trans_dur: float = 0.4,
-    width: int = 1920,
-    height: int = 1080,
+    width: int = 3840,
+    height: int = 2160,
     fps: int = 30,
 ):
     if len(clips) == 1:
@@ -154,8 +154,8 @@ def stitch_clips_chunked(
     work_dir: str,
     trans_dur: float = 0.4,
     batch_size: int = 12,
-    width: int = 1920,
-    height: int = 1080,
+    width: int = 3840,
+    height: int = 2160,
     fps: int = 30,
 ) -> str:
     batch_files = []
@@ -198,11 +198,16 @@ def stitch_clips_chunked(
 
 def finalize_youtube_video(
     silent_video: str,
-    audio_path: str,
+    audio_path: str | None,
     ass_path: str,
     output_path: str,
     burn_subtitles: bool = True,
 ):
+    video_options = [
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+        "-profile:v", "high", "-pix_fmt", "yuv420p",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+    ]
     if burn_subtitles:
         escaped_ass = ass_path.replace("\\", "/").replace(":", "\\:")
         cmd = [
@@ -210,8 +215,17 @@ def finalize_youtube_video(
             "-i", silent_video,
             "-i", audio_path,
             "-vf", f"ass={escaped_ass}",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-            "-pix_fmt", "yuv420p",
+            *video_options,
+            "-c:a", "aac", "-b:a", "384k", "-ar", "48000",
+            "-shortest", "-movflags", "+faststart",
+            output_path,
+        ]
+    elif audio_path:
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", silent_video,
+            "-i", audio_path,
+            *video_options,
             "-c:a", "aac", "-b:a", "384k", "-ar", "48000",
             "-shortest", "-movflags", "+faststart",
             output_path,
@@ -220,10 +234,8 @@ def finalize_youtube_video(
         cmd = [
             "ffmpeg", "-y",
             "-i", silent_video,
-            "-i", audio_path,
-            "-c:v", "copy",
-            "-c:a", "aac", "-b:a", "384k", "-ar", "48000",
-            "-shortest", "-movflags", "+faststart",
+            *video_options,
+            "-an", "-movflags", "+faststart",
             output_path,
         ]
 
