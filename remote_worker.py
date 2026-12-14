@@ -40,6 +40,8 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     else:
         action = "pan_right"
     pace = "fast" if "fast" in motion or "quick" in motion else "slow" if "slow" in motion else "medium"
+    max_seconds = max(1.0, float(options.get("max_output_seconds", 60.0)))
+    duration = min(duration, max_seconds / max(1, len(inputs)))
     for index, name in enumerate(inputs):
         image = job_dir / str(name)
         if image.suffix.lower() not in IMAGE_EXTS:
