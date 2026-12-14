@@ -1,0 +1,9 @@
+services:
+  video-bot:
+    build: .
+    container_name: video-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./temp:/app/temp
