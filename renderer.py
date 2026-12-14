@@ -65,7 +65,7 @@ def render_scene_clip(
             y_expr = "ih/2-(ih/zoom/2)"
 
         vf = (
-            f"scale=3840:2160:force_original_aspect_ratio=increase,crop=3840:2160,"
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
             f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={frames}:s={width}x{height}:fps={fps},"
             f"eq=gamma=1.10,setsar=1,fps={fps},format=yuv420p"
         )
