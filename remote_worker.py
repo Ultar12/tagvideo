@@ -1,0 +1,118 @@
+"""Non-Telegram worker used by TG_TAG over SSH.
+
+The worker receives a JSON spec inside the mounted /app/temp job directory and
+prints one JSON object on the final stdout line so the SSH bridge can retrieve
+its result.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+from renderer import render_scene_clip, stitch_clips_chunked, finalize_youtube_video
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+
+def run_ffmpeg(args: list[str]) -> None:
+    process = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if process.returncode:
+        raise RuntimeError(process.stderr[-2000:])
+
+
+def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
+    source = job_dir / files["input"]
+    output = job_dir / "output.mp4"
+    duration = max(1.0, float(options.get("duration_per_image", 4.0)))
+    fps = 30
+    clips = []
+    inputs = options.get("images") or [source.name]
+    motion = str(options.get("script", "")).lower()
+    if "zoom out" in motion or "zoom-out" in motion:
+        action = "reveal_zoom_out"
+    elif "pan left" in motion:
+        action = "pan_left"
+    elif "pan right" in motion:
+        action = "pan_right"
+    else:
+        action = "pan_right"
+    pace = "fast" if "fast" in motion or "quick" in motion else "slow" if "slow" in motion else "medium"
+    for index, name in enumerate(inputs):
+        image = job_dir / str(name)
+        if image.suffix.lower() not in IMAGE_EXTS:
+            raise RuntimeError("render requires image inputs")
+        clip = job_dir / f"scene_{index:04d}.mp4"
+        render_scene_clip(
+            scene={"duration": duration, "pace": options.get("pace", pace), "action": action},
+            asset_path=str(image), out_clip=str(clip),
+            width=int(options.get("width", 1920)), height=int(options.get("height", 1080)), fps=fps,
+        )
+        clips.append(str(clip))
+    silent = stitch_clips_chunked(
+        clips, str(job_dir), width=int(options.get("width", 1920)),
+        height=int(options.get("height", 1080)), fps=fps,
+    )
+    audio_name = files.get("audio")
+    if audio_name:
+        finalize_youtube_video(silent, str(job_dir / audio_name), str(job_dir / "missing.ass"), str(output), burn_subtitles=False)
+    else:
+        shutil.copyfile(silent, output)
+    return output
+
+
+def upscale_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
+    source = job_dir / files["input"]
+    is_image = source.suffix.lower() in IMAGE_EXTS
+    output = job_dir / ("upscaled_4k.jpg" if is_image else "upscaled_4k.mp4")
+    if is_image:
+        run_ffmpeg([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
+            "-vf", "scale=3840:2160:force_original_aspect_ratio=decrease:flags=lanczos,pad=3840:2160:(ow-iw)/2:(oh-ih)/2:color=black",
+            "-frames:v", "1", "-q:v", "2", str(output),
+        ])
+    else:
+        run_ffmpeg([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
+            "-vf", "scale=3840:2160:force_original_aspect_ratio=decrease:flags=lanczos,pad=3840:2160:(ow-iw)/2:(oh-ih)/2:color=black",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-c:a", "copy", "-movflags", "+faststart", str(output),
+        ])
+    return output
+
+
+def edit_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
+    source = job_dir / files["input"]
+    output = job_dir / "edited.mp4"
+    start = max(0.0, float(options.get("start", 0)))
+    duration = options.get("duration")
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", str(start), "-i", str(source)]
+    if duration is not None:
+        command += ["-t", str(max(0.1, float(duration)))]
+    command += ["-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,format=yuv420p", "-c:v", "libx264", "-crf", "20", "-preset", "fast", "-c:a", "aac", "-movflags", "+faststart", str(output)]
+    run_ffmpeg(command)
+    return output
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--spec", required=True)
+    args = parser.parse_args()
+    spec_path = Path(args.spec)
+    job_dir = spec_path.parent
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    operation = spec["operation"]
+    if operation == "render":
+        output = render_job(job_dir, spec["files"], spec.get("options") or {})
+    elif operation == "upscale":
+        output = upscale_job(job_dir, spec["files"], spec.get("options") or {})
+    elif operation == "edit":
+        output = edit_job(job_dir, spec["files"], spec.get("options") or {})
+    else:
+        raise RuntimeError(f"Unsupported operation: {operation}")
+    print(json.dumps({"output": output.name}))
+
+
+if __name__ == "__main__":
+    main()

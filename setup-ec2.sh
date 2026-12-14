@@ -1,28 +1,25 @@
-cat << 'EOF' > setup-ec2.sh
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
-if [ ! -f /swapfile ]; then
-  sudo fallocate -l 4G /swapfile
-  sudo chmod 600 /swapfile
-  sudo mkswap /swapfile
-  sudo swapon /swapfile
-  echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+  SUDO=""
+else
+  SUDO="sudo"
 fi
 
-sudo apt-get update && sudo apt-get upgrade -y
-sudo apt-get install -y \
-  docker.io \
-  docker-compose-v2 \
-  ffmpeg \
-  fonts-dejavu-core \
-  fontconfig \
-  git \
-  curl
+if [ ! -f /swapfile ]; then
+  $SUDO fallocate -l 4G /swapfile
+  $SUDO chmod 600 /swapfile
+  $SUDO mkswap /swapfile
+  $SUDO swapon /swapfile
+  grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' | $SUDO tee -a /etc/fstab >/dev/null
+fi
 
-sudo fc-cache -fv
-sudo usermod -aG docker $USER
-mkdir -p ~/video-bot/temp
-EOF
-
-chmod +x setup-ec2.sh && ./setup-ec2.sh && newgrp docker
+$SUDO apt-get update
+$SUDO apt-get install -y docker.io docker-compose-v2 ffmpeg fonts-dejavu-core fontconfig git curl
+$SUDO fc-cache -fv
+$SUDO systemctl enable --now docker
+$SUDO usermod -aG docker "$USER" || true
+mkdir -p "$HOME/tagvideo/temp"
+printf 'Docker and tagvideo prerequisites are installed.\n'
+printf 'If Docker permission is denied for your current shell, log out and back in once.\n'

@@ -1,9 +1,12 @@
 services:
   video-bot:
     build: .
-    container_name: video-bot
+    container_name: tagvideo-api
     restart: unless-stopped
     env_file:
       - .env
     volumes:
       - ./temp:/app/temp
+    ports:
+      - "8000:8000"
+    command: gunicorn --bind 0.0.0.0:8000 --workers 1 --threads 4 --timeout 3600 api_server:app
