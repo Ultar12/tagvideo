@@ -72,8 +72,8 @@ def render_scene_clip(
 
         cmd = [
             "ffmpeg", "-y",
-            "-framerate", str(fps), "-loop", "1",
-            "-t", str(duration), "-i", asset_path,
+            "-framerate", "1", "-loop", "1",
+            "-t", "1", "-i", asset_path,
             "-vf", vf,
             "-r", str(fps),
             "-c:v", "libx264", "-preset", "fast", "-crf", "18",
