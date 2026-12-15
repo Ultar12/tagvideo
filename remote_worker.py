@@ -74,13 +74,13 @@ def upscale_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     if is_image:
         run_ffmpeg([
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-            "-vf", "scale=3840:2160:force_original_aspect_ratio=decrease:flags=lanczos,pad=3840:2160:(ow-iw)/2:(oh-ih)/2:color=black,unsharp=5:5:0.35:5:5:0",
+            "-vf", "scale=3840:2160:force_original_aspect_ratio=increase:flags=lanczos,crop=3840:2160:(iw-3840)/2:(ih-2160)/2,unsharp=5:5:0.35:5:5:0",
             "-frames:v", "1", "-q:v", "2", str(output),
         ])
     else:
         run_ffmpeg([
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-            "-vf", "scale=3840:2160:force_original_aspect_ratio=decrease:flags=lanczos,pad=3840:2160:(ow-iw)/2:(oh-ih)/2:color=black,unsharp=5:5:0.35:5:5:0,format=yuv420p",
+            "-vf", "scale=3840:2160:force_original_aspect_ratio=increase:flags=lanczos,crop=3840:2160:(iw-3840)/2:(ih-2160)/2,unsharp=5:5:0.35:5:5:0,format=yuv420p",
             "-map", "0:v:0", "-map", "0:a?",
             "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-profile:v", "high", "-pix_fmt", "yuv420p",
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
