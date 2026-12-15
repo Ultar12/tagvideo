@@ -73,8 +73,8 @@ def create_job():
     if not authorized():
         return jsonify({"error": "unauthorized"}), 401
     operation = (request.form.get("operation") or "").strip().lower()
-    if operation not in {"render", "upscale", "edit"}:
-        return jsonify({"error": "operation must be render, upscale, or edit"}), 400
+    if operation not in {"render", "upscale", "edit", "join"}:
+        return jsonify({"error": "operation must be render, upscale, edit, or join"}), 400
     job_id = uuid.uuid4().hex
     directory = ROOT / job_id
     directory.mkdir(parents=True)
@@ -86,7 +86,7 @@ def create_job():
         destination = directory / safe_name
         uploaded.save(destination)
         saved[field] = safe_name
-    if "input" not in saved and operation != "render":
+    if "input" not in saved and operation not in {"render", "join"}:
         shutil.rmtree(directory, ignore_errors=True)
         return jsonify({"error": "an input file is required"}), 400
     options = json.loads(request.form.get("options") or "{}")
@@ -97,6 +97,12 @@ def create_job():
             return jsonify({"error": "render requires at least one image file"}), 400
         saved["input"] = images[0]
         options["images"] = images
+    if operation == "join":
+        clips = [name for field, name in saved.items() if field.startswith("clip")]
+        if len(clips) < 2:
+            shutil.rmtree(directory, ignore_errors=True)
+            return jsonify({"error": "join requires at least two clip files"}), 400
+        saved["clips"] = clips
     spec = {"operation": operation, "files": saved, "options": options}
     (directory / "job.json").write_text(json.dumps(spec), encoding="utf-8")
     (directory / "status.json").write_text(json.dumps({"status": "processing"}), encoding="utf-8")

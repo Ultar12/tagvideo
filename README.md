@@ -2,6 +2,8 @@
 
 `tagvideo` runs the video renderer on an EC2 server. TG_TAG connects to it through an authenticated HTTP endpoint. TG_TAG does not need the EC2 SSH key after deployment.
 
+The authenticated `POST /v1/jobs` endpoint accepts `operation=join` for video clips and `operation=render` for image sequences. TG_TAG exposes video joining through `/edit`: send 2 or more clips in order, optionally upload a music or voiceover track, then send `/done` for smooth 0.40-second visual dissolves and audio crossfades, or `/done mute` for a silent result. The finished video is returned to the Telegram chat.
+
 ## Three Termius setup steps
 
 ### 1. Connect to EC2 and clone the repository

@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 from renderer import render_scene_clip, stitch_clips_chunked, finalize_youtube_video
+from video_stitcher import stitch_clips_fast, stitch_clips_with_dissolve
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
@@ -100,6 +101,27 @@ def edit_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     return output
 
 
+def join_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
+    """Join uploaded clips in order, optionally dissolving cuts and overlaying voiceover."""
+    names = files.get("clips") or []
+    if len(names) < 2:
+        raise RuntimeError("join requires at least two video clips")
+    clips = [str(job_dir / name) for name in names]
+    voiceover = job_dir / files["voiceover"] if files.get("voiceover") else None
+    output = job_dir / "joined.mp4"
+    if options.get("dissolve"):
+        stitch_clips_with_dissolve(
+            clips, output,
+            trans_dur=float(options.get("transition_seconds", 0.40)),
+            fps=int(options.get("fps", 30)),
+            voiceover_path=voiceover,
+            mute_audio=bool(options.get("mute_audio", False)),
+        )
+    else:
+        stitch_clips_fast(clips, output, voiceover_path=voiceover)
+    return output
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--spec", required=True)
@@ -114,6 +136,8 @@ def main() -> None:
         output = upscale_job(job_dir, spec["files"], spec.get("options") or {})
     elif operation == "edit":
         output = edit_job(job_dir, spec["files"], spec.get("options") or {})
+    elif operation == "join":
+        output = join_job(job_dir, spec["files"], spec.get("options") or {})
     else:
         raise RuntimeError(f"Unsupported operation: {operation}")
     print(json.dumps({"output": output.name}))
