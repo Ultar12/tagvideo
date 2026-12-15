@@ -60,7 +60,7 @@ def burn_dialogue_subtitles(input_video: str | Path, output_video: str | Path, *
             device="cpu",
             compute_type="int8",
             download_root=cache_dir,
-            token=hf_token,
+            use_auth_token=hf_token,
         )
         segments, _info = model.transcribe(
             str(source), beam_size=5, vad_filter=True, condition_on_previous_text=False,
