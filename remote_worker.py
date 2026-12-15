@@ -15,6 +15,7 @@ from pathlib import Path
 from renderer import render_scene_clip, stitch_clips_chunked, finalize_youtube_video
 from video_stitcher import stitch_clips_join
 from subtitle_generator import burn_dialogue_subtitles
+from rhythm_sync import stitch_rhythm_movie
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
@@ -123,6 +124,19 @@ def join_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     if mode not in {"action", "story"}:
         raise ValueError("mode must be 'action' or 'story'.")
     default_duration = 0.70 if mode == "story" else 0.60
+    if voiceover and voiceover.is_file():
+        return stitch_rhythm_movie(
+            clips,
+            voiceover,
+            output,
+            mode=mode,
+            fps=int(options.get("fps", 30)),
+            width=width,
+            height=height,
+            keep_ambient=not bool(options.get("mute_audio", False)),
+            burn_subtitles=True,
+        )
+
     stitch_clips_join(
         clips,
         stitched,
