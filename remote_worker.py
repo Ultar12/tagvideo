@@ -14,6 +14,7 @@ from pathlib import Path
 
 from renderer import render_scene_clip, stitch_clips_chunked, finalize_youtube_video
 from video_stitcher import stitch_clips_fast, stitch_clips_with_dissolve
+from subtitle_generator import burn_dialogue_subtitles
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
@@ -102,23 +103,28 @@ def edit_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
 
 
 def join_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
-    """Join uploaded clips in order, optionally dissolving cuts and overlaying voiceover."""
+    """Join clips, burn dialogue subtitles, and optionally silence the final result."""
     names = files.get("clips") or []
     if len(names) < 2:
         raise RuntimeError("join requires at least two video clips")
     clips = [str(job_dir / name) for name in names]
     voiceover = job_dir / files["voiceover"] if files.get("voiceover") else None
+    stitched = job_dir / "stitched.mp4"
     output = job_dir / "joined.mp4"
     if options.get("dissolve"):
         stitch_clips_with_dissolve(
-            clips, output,
+            clips, stitched,
             trans_dur=float(options.get("transition_seconds", 0.40)),
             fps=int(options.get("fps", 30)),
             voiceover_path=voiceover,
-            mute_audio=bool(options.get("mute_audio", False)),
+            mute_audio=False,
         )
     else:
-        stitch_clips_fast(clips, output, voiceover_path=voiceover)
+        stitch_clips_fast(clips, stitched, voiceover_path=voiceover)
+    burn_dialogue_subtitles(
+        stitched, output, mute_audio=bool(options.get("mute_audio", False)),
+    )
+    stitched.unlink(missing_ok=True)
     return output
 
 

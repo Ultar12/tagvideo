@@ -5,8 +5,12 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+      WHISPER_CACHE_DIR: /app/model_cache
     volumes:
       - ./temp:/app/temp
+      - ./model_cache:/app/model_cache
     ports:
       - "8000:8000"
     command: gunicorn --bind 0.0.0.0:8000 --workers 1 --threads 4 --timeout 3600 api_server:app
