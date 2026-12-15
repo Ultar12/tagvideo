@@ -123,6 +123,14 @@ def edit_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     return output
 
 
+def subtitle_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
+    """Transcribe and burn dialogue subtitles on the tagvideo machine."""
+    source = job_dir / files["input"]
+    output = job_dir / "captioned.mp4"
+    burn_dialogue_subtitles(str(source), str(output), mute_audio=False)
+    return output
+
+
 def join_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     """Join clips in action/story mode, then burn dialogue subtitles."""
     names = files.get("clips") or []
@@ -187,6 +195,8 @@ def main() -> None:
     operation = spec["operation"]
     if operation == "render":
         output = render_job(job_dir, spec["files"], spec.get("options") or {})
+    elif operation == "subtitle":
+        output = subtitle_job(job_dir, spec["files"], spec.get("options") or {})
     elif operation == "upscale":
         output = upscale_job(job_dir, spec["files"], spec.get("options") or {})
     elif operation == "edit":
