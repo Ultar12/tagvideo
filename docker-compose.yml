@@ -5,9 +5,6 @@ services:
     restart: unless-stopped
     env_file:
       - .env
-    environment:
-      WHISPER_MODEL: ${WHISPER_MODEL:-small}
-      WHISPER_CACHE_DIR: /app/model_cache
     volumes:
       - ./temp:/app/temp
       - ./model_cache:/app/model_cache

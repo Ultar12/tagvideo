@@ -1,4 +1,4 @@
-"""Automatic dialogue transcription and movie-style burned-in subtitles."""
+"""Offline dialogue transcription (Vosk) and guaranteed burned-in PNG captions (Pillow + FFmpeg overlay)."""
 from __future__ import annotations
 
 import json
@@ -8,13 +8,20 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import urllib.request
+import wave
+import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from faster_whisper import WhisperModel
+from PIL import Image, ImageDraw, ImageFont
 
-_MODEL_CACHE: dict[tuple[str, str], WhisperModel] = {}
+if TYPE_CHECKING:
+    from vosk import Model
+
+_VOSK_MODEL: Model | None = None
+_MODEL_NAME = "vosk-model-small-en-us-0.15"
+_MODEL_URL = f"https://alphacephei.com/vosk/models/{_MODEL_NAME}.zip"
 
 
 def _run(command: list[str]) -> None:
@@ -23,8 +30,8 @@ def _run(command: list[str]) -> None:
         raise RuntimeError((result.stderr or result.stdout)[-2500:] or "FFmpeg failed")
 
 
-def _probe_media(path: Path) -> tuple[bool, bool]:
-    """Return (has_audio, is_vertical) accounting for phone rotation metadata."""
+def _probe_video(path: Path) -> tuple[bool, int, int]:
+    """Return (has_audio, display_width, display_height) accounting for phone rotation."""
     result = subprocess.run(
         [
             "ffprobe", "-v", "error",
@@ -35,11 +42,11 @@ def _probe_media(path: Path) -> tuple[bool, bool]:
         text=True,
     )
     if result.returncode != 0 or not result.stdout.strip():
-        return False, False
+        return False, 1920, 1080
 
     data = json.loads(result.stdout)
     has_audio = False
-    is_vertical = False
+    width, height = 1920, 1080
 
     for stream in data.get("streams", []):
         ctype = stream.get("codec_type")
@@ -55,57 +62,159 @@ def _probe_media(path: Path) -> tuple[bool, bool]:
                     rot = abs(int(sd["rotation"]))
             if rot in (90, 270):
                 w, h = h, w
-            is_vertical = h > w
+            width, height = w, h
 
-    return has_audio, is_vertical
-
-
-def _get_whisper_model(model_size: str, cache_dir: str) -> WhisperModel:
-    key = (model_size, cache_dir)
-    if key not in _MODEL_CACHE:
-        from faster_whisper import WhisperModel
-
-        # Strip stale/expired HF tokens so public Whisper models download anonymously
-        for env_key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN"):
-            os.environ.pop(env_key, None)
-
-        Path(cache_dir).mkdir(parents=True, exist_ok=True)
-        _MODEL_CACHE[key] = WhisperModel(
-            model_size,
-            device="cpu",
-            compute_type="int8",
-            download_root=cache_dir,
-        )
-    return _MODEL_CACHE[key]
+    # Ensure even dimensions for libx264 yuv420p
+    width -= width % 2
+    height -= height % 2
+    return has_audio, max(width, 2), max(height, 2)
 
 
-def _srt_time(seconds: float) -> str:
-    milliseconds = max(0, round(seconds * 1000))
-    hours, remainder = divmod(milliseconds, 3_600_000)
-    minutes, remainder = divmod(remainder, 60_000)
-    whole_seconds, milliseconds = divmod(remainder, 1000)
-    return f"{hours:02d}:{minutes:02d}:{whole_seconds:02d},{milliseconds:03d}"
+def _get_vosk_model() -> Model:
+    global _VOSK_MODEL
+    if _VOSK_MODEL is not None:
+        return _VOSK_MODEL
+
+    from vosk import Model, SetLogLevel
+
+    SetLogLevel(-1)
+    cache_dir = Path(os.getenv("WHISPER_CACHE_DIR", "/app/model_cache"))
+    model_dir = cache_dir / _MODEL_NAME
+
+    if not model_dir.exists():
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        zip_path = cache_dir / f"{_MODEL_NAME}.zip"
+        print(f"Downloading offline Vosk speech model to {model_dir}...", file=sys.stderr, flush=True)
+        urllib.request.urlretrieve(_MODEL_URL, zip_path)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(cache_dir)
+        zip_path.unlink(missing_ok=True)
+
+    _VOSK_MODEL = Model(str(model_dir))
+    return _VOSK_MODEL
 
 
-def _wrap_caption(text: str, max_chars: int = 42) -> str:
-    lines = textwrap.wrap(
-        " ".join(text.split()),
-        width=max_chars,
-        break_long_words=False,
-        break_on_hyphens=False,
-    )
+def _transcribe_words(wav_path: Path) -> list[dict]:
+    """Transcribe 16kHz mono PCM WAV with Vosk and return word-level timestamps."""
+    from vosk import KaldiRecognizer
+
+    model = _get_vosk_model()
+    words: list[dict] = []
+
+    with wave.open(str(wav_path), "rb") as wf:
+        rec = KaldiRecognizer(model, wf.getframerate())
+        rec.SetWords(True)
+
+        while True:
+            data = wf.readframes(4000)
+            if not data:
+                break
+            if rec.AcceptWaveform(data):
+                res = json.loads(rec.Result())
+                words.extend(res.get("result") or [])
+
+        final_res = json.loads(rec.FinalResult())
+        words.extend(final_res.get("result") or [])
+
+    return [w for w in words if str(w.get("word", "")).strip()]
+
+
+def _group_words_into_captions(words: list[dict], is_vertical: bool) -> list[dict]:
+    """Group timed words into clean 1-2 line phrases that clear during speech pauses."""
+    if not words:
+        return []
+
+    max_words = 5 if is_vertical else 8
+    max_chars = 26 if is_vertical else 42
+    captions: list[dict] = []
+    bucket: list[dict] = []
+
+    for w in words:
+        if bucket:
+            pause_gap = float(w["start"]) - float(bucket[-1]["end"])
+            current_len = sum(len(x["word"]) + 1 for x in bucket) + len(w["word"])
+            if len(bucket) >= max_words or current_len > max_chars or pause_gap > 0.65:
+                captions.append({
+                    "start": float(bucket[0]["start"]),
+                    "end": float(bucket[-1]["end"]),
+                    "text": " ".join(x["word"] for x in bucket),
+                })
+                bucket = []
+        bucket.append(w)
+
+    if bucket:
+        captions.append({
+            "start": float(bucket[0]["start"]),
+            "end": float(bucket[-1]["end"]),
+            "text": " ".join(x["word"] for x in bucket),
+        })
+
+    # Prevent boundary overlap between consecutive captions
+    for i in range(len(captions)):
+        captions[i]["end"] = max(captions[i]["end"], captions[i]["start"] + 0.35)
+        if i + 1 < len(captions) and captions[i]["end"] > captions[i + 1]["start"] - 0.02:
+            captions[i]["end"] = max(captions[i]["start"] + 0.15, captions[i + 1]["start"] - 0.02)
+
+    return captions
+
+
+def _load_bold_font(font_size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    ]
+    for path in candidates:
+        if Path(path).exists():
+            return ImageFont.truetype(path, font_size)
+
+    font_root = Path("/usr/share/fonts")
+    if font_root.exists():
+        for ttf in font_root.rglob("*.ttf"):
+            return ImageFont.truetype(str(ttf), font_size)
+
+    return ImageFont.load_default()
+
+
+def _render_caption_png(text: str, width: int, height: int, out_png: Path) -> None:
+    """Render crisp white text with a thick black border onto a transparent PNG strip."""
+    is_vertical = height > width
+    wrap_width = 24 if is_vertical else 38
+    lines = textwrap.wrap(text.strip(), width=wrap_width, break_long_words=False)
     if len(lines) > 2:
         lines = [" ".join(lines[:-1]), lines[-1]]
-    return "\n".join(lines[:2])
+    formatted = "\n".join(lines[:2])
 
+    font_size = max(26, int(min(width, height) * (0.046 if is_vertical else 0.050)))
+    stroke_w = max(3, font_size // 11)
+    font = _load_bold_font(font_size)
 
-def _escape_ffmpeg_filter_path(path: Path) -> str:
-    return (
-        str(path)
-        .replace("\\", "\\\\")
-        .replace(":", "\\:")
-        .replace("'", "\\'")
+    dummy = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(dummy)
+    bbox = draw.multiline_textbbox(
+        (0, 0), formatted, font=font, spacing=8, stroke_width=stroke_w, align="center"
     )
+    text_w = bbox[2] - bbox[0]
+    text_h = bbox[3] - bbox[1]
+
+    strip_h = text_h + stroke_w * 2 + 24
+    strip = Image.new("RGBA", (width, strip_h), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(strip)
+
+    draw_x = max(12, (width - text_w) // 2 - bbox[0])
+    draw_y = 12 + stroke_w - bbox[1]
+
+    sdraw.multiline_text(
+        (draw_x, draw_y),
+        formatted,
+        font=font,
+        fill=(255, 255, 255, 255),
+        stroke_width=stroke_w,
+        stroke_fill=(0, 0, 0, 255),
+        spacing=8,
+        align="center",
+    )
+    strip.save(out_png, "PNG")
 
 
 def burn_dialogue_subtitles(
@@ -114,97 +223,77 @@ def burn_dialogue_subtitles(
     *,
     mute_audio: bool = False,
 ) -> bool:
-    """Transcribe the joined clip and burn white outlined captions into its lower edge.
-
-    Returns True when speech captions were added. For clips without an audio
-    stream or recognized speech, the video is copied through (silently if asked).
-    """
+    """Transcribe dialogue offline with Vosk and overlay burned-in PNG captions."""
     source, output = Path(input_video), Path(output_video)
     output.parent.mkdir(parents=True, exist_ok=True)
-    has_audio, is_vertical = _probe_media(source)
-    max_chars = 30 if is_vertical else 42
+    has_audio, width, height = _probe_video(source)
+    is_vertical = height > width
 
-    with tempfile.TemporaryDirectory(prefix="subtitle-work-", dir=str(output.parent)) as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="vosk-subs-", dir=str(output.parent)) as temp_dir:
         temp_path = Path(temp_dir)
-        subtitles_path: Path | None = None
+        captions: list[dict] = []
 
         if has_audio:
             try:
-                model_size = os.getenv("WHISPER_MODEL", "base.en").strip() or "base.en"
-                cache_dir = os.getenv("WHISPER_CACHE_DIR", "/app/model_cache")
-                language = os.getenv("WHISPER_LANGUAGE", "en").strip() or None
-                model = _get_whisper_model(model_size, cache_dir)
-
-                audio_path = temp_path / "audio.wav"
+                wav_path = temp_path / "audio_16k.wav"
                 _run([
                     "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                     "-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
-                    "-c:a", "pcm_s16le", str(audio_path),
+                    "-c:a", "pcm_s16le", str(wav_path),
                 ])
 
-                # Guard against 0-duration or corrupt audio streams that crash faster-whisper
-                if audio_path.exists() and audio_path.stat().st_size > 1600:
-                    transcribe_options = {
-                        "beam_size": 5,
-                        "vad_filter": False,
-                        "condition_on_previous_text": False,
-                    }
-                    if language:
-                        transcribe_options["language"] = language
-
-                    segments, _info = model.transcribe(str(audio_path), **transcribe_options)
-                    subtitles: list[str] = []
-                    for index, segment in enumerate(segments, start=1):
-                        caption = _wrap_caption(segment.text, max_chars=max_chars)
-                        if caption:
-                            subtitles.append(
-                                f"{index}\n{_srt_time(segment.start)} --> {_srt_time(segment.end)}\n{caption}\n"
-                            )
-
-                    if subtitles:
-                        subtitles_path = temp_path / f"{output.stem}.captions.srt"
-                        subtitles_path.write_text("\n".join(subtitles), encoding="utf-8")
-                        print(f"Subtitle transcription produced {len(subtitles)} caption segments", file=sys.stderr, flush=True)
-                    else:
-                        print("WARNING: subtitle transcription produced zero caption segments", file=sys.stderr, flush=True)
+                if wav_path.exists() and wav_path.stat().st_size > 1600:
+                    words = _transcribe_words(wav_path)
+                    captions = _group_words_into_captions(words, is_vertical=is_vertical)
+                    print(f"Vosk produced {len(captions)} caption segments", file=sys.stderr, flush=True)
                 else:
                     print("WARNING: extracted audio stream is empty; skipping subtitles", file=sys.stderr, flush=True)
-
             except Exception as exc:
                 print(
-                    f"WARNING: subtitle transcription skipped: {type(exc).__name__}: {exc}",
+                    f"WARNING: Vosk transcription skipped: {type(exc).__name__}: {exc}",
                     file=sys.stderr,
                     flush=True,
                 )
                 if os.getenv("SUBTITLE_STRICT", "0").strip().lower() in {"1", "true", "yes"}:
                     raise
 
-        # Fast-path copy when no subtitles were generated and audio doesn't need stripping
-        if subtitles_path is None and not mute_audio:
-            if source.resolve() != output.resolve():
-                shutil.copy2(source, output)
+        if not captions:
+            if not mute_audio:
+                if source.resolve() != output.resolve():
+                    shutil.copy2(source, output)
+                return False
+            _run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(source), "-map", "0:v:0", "-c:v", "copy", "-an",
+                "-movflags", "+faststart", str(output),
+            ])
             return False
 
-        command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source)]
-        if subtitles_path is not None:
-            escaped_srt = _escape_ffmpeg_filter_path(subtitles_path)
-            if is_vertical:
-                force_style = (
-                    "FontName=DejaVu Sans,FontSize=14,PrimaryColour=&H00FFFFFF,"
-                    "OutlineColour=&H00101010,BorderStyle=1,Outline=2,Shadow=1,"
-                    "Alignment=2,MarginL=24,MarginR=24,MarginV=55"
-                )
-            else:
-                force_style = (
-                    "FontName=DejaVu Sans,FontSize=18,PrimaryColour=&H00FFFFFF,"
-                    "OutlineColour=&H00101010,BorderStyle=1,Outline=2,Shadow=1,"
-                    "Alignment=2,MarginL=24,MarginR=24,MarginV=32"
-                )
-            vf = f"scale=trunc(iw/2)*2:trunc(ih/2)*2,subtitles='{escaped_srt}':force_style='{force_style}'"
-            command += ["-vf", vf, "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"]
-        else:
-            command += ["-map", "0:v:0", "-c:v", "copy"]
+        # Render transparent PNG strips for each caption and composite via FFmpeg overlay
+        margin_v = int(height * (0.14 if is_vertical else 0.065))
+        inputs = ["-i", str(source)]
+        filters = ["[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2[v0]"]
 
+        for idx, cap in enumerate(captions, start=1):
+            png_path = temp_path / f"cap_{idx:04d}.png"
+            _render_caption_png(cap["text"], width, height, png_path)
+            inputs.extend(["-i", str(png_path)])
+
+            prev_label = f"v{idx - 1}"
+            next_label = "vout" if idx == len(captions) else f"v{idx}"
+            start_t = f"{cap['start']:.3f}"
+            end_t = f"{cap['end']:.3f}"
+            filters.append(
+                f"[{prev_label}][{idx}:v]overlay=x=0:y=H-h-{margin_v}:enable='between(t,{start_t},{end_t})'[{next_label}]"
+            )
+
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            *inputs,
+            "-filter_complex", ";".join(filters),
+            "-map", "[vout]",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        ]
         if mute_audio:
             command += ["-an"]
         else:
@@ -212,4 +301,4 @@ def burn_dialogue_subtitles(
 
         command += ["-movflags", "+faststart", str(output)]
         _run(command)
-        return subtitles_path is not None
+        return True

@@ -2,9 +2,9 @@
 
 `tagvideo` runs the video renderer on an EC2 server. TG_TAG connects to it through an authenticated HTTP endpoint. TG_TAG does not need the EC2 SSH key after deployment.
 
-The authenticated `POST /v1/jobs` endpoint accepts `operation=join` for video clips and `operation=render` for image sequences. TG_TAG exposes video joining through `/edit`: use `/edit t` for 1080x1920 TikTok portrait or `/edit yt` for 1920x1080 YouTube landscape; bare `/edit` keeps the first clip's aspect ratio. Send 2 or more clips in order, optionally upload a music or voiceover track, then send `/done` for smooth 0.40-second visual dissolves and audio crossfades. The joined speech is automatically transcribed with CPU Whisper and burned in as white, outlined subtitles along the bottom of the video. `/done mute` produces a silent video but still transcribes the original clip audio and burns in the subtitles. The finished video is returned to the Telegram chat.
+The authenticated `POST /v1/jobs` endpoint accepts `operation=join` for video clips and `operation=render` for image sequences. TG_TAG exposes video joining through `/edit`: use `/edit t` for 1080x1920 TikTok portrait or `/edit yt` for 1920x1080 YouTube landscape; bare `/edit` keeps the first clip's aspect ratio. Send 2 or more clips in order, optionally upload a music or voiceover track, then send `/done` for smooth 0.40-second visual dissolves and audio crossfades. The joined speech is automatically transcribed offline with Vosk and burned in as crisp white, outlined PNG captions along the bottom of the video. `/done mute` produces a silent video but still transcribes the original clip audio and burns in the subtitles. The finished video is returned to the Telegram chat.
 
-The first join after deployment downloads the configured Whisper model (default `small`) into `./model_cache`; later jobs reuse it. Set `WHISPER_MODEL` in `.env` to choose another faster-whisper model size. Ensure the EC2 instance has enough memory and outbound internet access for the initial model download.
+The first join after deployment downloads the offline `vosk-model-small-en-us-0.15` model into `./model_cache`; later jobs reuse it. No Hugging Face token or Whisper configuration is required. Ensure the EC2 instance has outbound internet access for the initial model download.
 
 ## Three Termius setup steps
 
