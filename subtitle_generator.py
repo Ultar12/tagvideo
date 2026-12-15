@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
 _VOSK_MODEL: Model | None = None
 _MODEL_NAME = "vosk-model-small-en-us-0.15"
 _MODEL_URL = f"https://alphacephei.com/vosk/models/{_MODEL_NAME}.zip"
+CAPTION_START_DELAY = 0.06
+CAPTION_END_PADDING = 0.10
 
 
 def _run(command: list[str]) -> None:
@@ -124,6 +127,22 @@ def _group_words_into_captions(words: list[dict], is_vertical: bool) -> list[dic
     if not words:
         return []
 
+    # Some recognizers return punctuation as its own timestamped token. Merge it
+    # before applying character/word limits so a full stop never starts a new cue.
+    punctuation_only = re.compile(r"^[\s.,!?;:%…()\[\]{}]+$")
+    merged_words: list[dict] = []
+    for word in words:
+        value = str(word.get("word", "")).strip()
+        if merged_words and punctuation_only.fullmatch(value):
+            merged_words[-1] = {
+                **merged_words[-1],
+                "word": f"{merged_words[-1]['word']}{value}",
+                "end": max(float(merged_words[-1]["end"]), float(word["end"])),
+            }
+        else:
+            merged_words.append({**word, "word": value})
+    words = [word for word in merged_words if word["word"]]
+
     max_words = 5 if is_vertical else 8
     max_chars = 26 if is_vertical else 42
     captions: list[dict] = []
@@ -133,10 +152,13 @@ def _group_words_into_captions(words: list[dict], is_vertical: bool) -> list[dic
         if bucket:
             pause_gap = float(w["start"]) - float(bucket[-1]["end"])
             current_len = sum(len(x["word"]) + 1 for x in bucket) + len(w["word"])
-            if len(bucket) >= max_words or current_len > max_chars or pause_gap > 0.65:
+            sentence_end = str(bucket[-1]["word"]).endswith((".", "!", "?", "…"))
+            if len(bucket) >= max_words or current_len > max_chars or pause_gap > 0.65 or sentence_end:
                 captions.append({
-                    "start": float(bucket[0]["start"]),
-                    "end": float(bucket[-1]["end"]),
+                    # Add a small onset safety delay so captions do not lead
+                    # the speaker when recognizer timestamps run early.
+                    "start": float(bucket[0]["start"]) + CAPTION_START_DELAY,
+                    "end": float(bucket[-1]["end"]) + CAPTION_END_PADDING,
                     "text": " ".join(x["word"] for x in bucket),
                 })
                 bucket = []
@@ -144,8 +166,8 @@ def _group_words_into_captions(words: list[dict], is_vertical: bool) -> list[dic
 
     if bucket:
         captions.append({
-            "start": float(bucket[0]["start"]),
-            "end": float(bucket[-1]["end"]),
+            "start": float(bucket[0]["start"]) + CAPTION_START_DELAY,
+            "end": float(bucket[-1]["end"]) + CAPTION_END_PADDING,
             "text": " ".join(x["word"] for x in bucket),
         })
 
