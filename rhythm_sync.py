@@ -7,13 +7,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import wave
 from pathlib import Path
 
 from subtitle_generator import (
-    _get_vosk_model,
     _group_words_into_captions,
     _render_caption_png,
+    _transcribe_words,
 )
 
 
@@ -55,26 +54,8 @@ def _probe_media(path: str | Path) -> tuple[int, int, float, bool]:
 
 
 def _transcribe_voiceover(wav_path: Path) -> list[dict]:
-    """Extract word-level timestamps from the clean master voiceover WAV."""
-    from vosk import KaldiRecognizer
-
-    model = _get_vosk_model()
-    words: list[dict] = []
-
-    with wave.open(str(wav_path), "rb") as wf:
-        rec = KaldiRecognizer(model, wf.getframerate())
-        rec.SetWords(True)
-        while True:
-            data = wf.readframes(4000)
-            if not data:
-                break
-            if rec.AcceptWaveform(data):
-                res = json.loads(rec.Result())
-                words.extend(res.get("result") or [])
-        final_res = json.loads(rec.FinalResult())
-        words.extend(final_res.get("result") or [])
-
-    return [w for w in words if str(w.get("word", "")).strip()]
+    """Extract Whisper word-level timestamps from the clean voiceover WAV."""
+    return _transcribe_words(wav_path)
 
 
 def _extract_pause_candidates(words: list[dict], total_duration: float) -> list[tuple[float, float]]:
@@ -397,7 +378,7 @@ def stitch_rhythm_movie(
         target_h = (height or src_h) - ((height or src_h) % 2)
         is_vertical = target_h > target_w
 
-        # 1. Decode voiceover to 16kHz mono WAV and extract word timestamps via Vosk
+        # 1. Decode voiceover to 16kHz mono WAV and extract word timestamps via Whisper
         vo_wav = work_dir / "voiceover_16k.wav"
         _run([
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",

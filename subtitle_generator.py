@@ -1,4 +1,4 @@
-"""Offline dialogue transcription (Vosk) and guaranteed burned-in PNG captions (Pillow + FFmpeg overlay)."""
+"""Offline Whisper dialogue transcription and guaranteed burned-in PNG captions."""
 from __future__ import annotations
 
 import json
@@ -9,20 +9,15 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import urllib.request
-import wave
-import zipfile
+import threading
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from PIL import Image, ImageDraw, ImageFont
 
-if TYPE_CHECKING:
-    from vosk import Model
-
-_VOSK_MODEL: Model | None = None
-_MODEL_NAME = "vosk-model-small-en-us-0.15"
-_MODEL_URL = f"https://alphacephei.com/vosk/models/{_MODEL_NAME}.zip"
+_WHISPER_MODEL = None
+_MODEL_LOCK = threading.Lock()
+_INFERENCE_LOCK = threading.Lock()
+_MODEL_NAME = os.getenv("WHISPER_MODEL", "tiny").strip() or "tiny"
 CAPTION_START_DELAY = 0.06
 CAPTION_END_PADDING = 0.10
 
@@ -73,53 +68,50 @@ def _probe_video(path: Path) -> tuple[bool, int, int]:
     return has_audio, max(width, 2), max(height, 2)
 
 
-def _get_vosk_model() -> Model:
-    global _VOSK_MODEL
-    if _VOSK_MODEL is not None:
-        return _VOSK_MODEL
-
-    from vosk import Model, SetLogLevel
-
-    SetLogLevel(-1)
-    cache_dir = Path(os.getenv("WHISPER_CACHE_DIR", "/app/model_cache"))
-    model_dir = cache_dir / _MODEL_NAME
-
-    if not model_dir.exists():
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        zip_path = cache_dir / f"{_MODEL_NAME}.zip"
-        print(f"Downloading offline Vosk speech model to {model_dir}...", file=sys.stderr, flush=True)
-        urllib.request.urlretrieve(_MODEL_URL, zip_path)
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(cache_dir)
-        zip_path.unlink(missing_ok=True)
-
-    _VOSK_MODEL = Model(str(model_dir))
-    return _VOSK_MODEL
+def _get_whisper_model():
+    global _WHISPER_MODEL
+    if _WHISPER_MODEL is not None:
+        return _WHISPER_MODEL
+    with _MODEL_LOCK:
+        if _WHISPER_MODEL is not None:
+            return _WHISPER_MODEL
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError as exc:
+            raise RuntimeError("Remote subtitles require faster-whisper on tagvideo.") from exc
+        cache_dir = os.getenv("WHISPER_CACHE_DIR") or "/app/model_cache"
+        _WHISPER_MODEL = WhisperModel(
+            _MODEL_NAME,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=max(1, min(int(os.getenv("WHISPER_CPU_THREADS", "8")), 32)),
+            download_root=cache_dir,
+        )
+    return _WHISPER_MODEL
 
 
 def _transcribe_words(wav_path: Path) -> list[dict]:
-    """Transcribe 16kHz mono PCM WAV with Vosk and return word-level timestamps."""
-    from vosk import KaldiRecognizer
-
-    model = _get_vosk_model()
+    """Transcribe 16kHz mono PCM WAV with Whisper and return word timestamps."""
+    model = _get_whisper_model()
     words: list[dict] = []
-
-    with wave.open(str(wav_path), "rb") as wf:
-        rec = KaldiRecognizer(model, wf.getframerate())
-        rec.SetWords(True)
-
-        while True:
-            data = wf.readframes(4000)
-            if not data:
-                break
-            if rec.AcceptWaveform(data):
-                res = json.loads(rec.Result())
-                words.extend(res.get("result") or [])
-
-        final_res = json.loads(rec.FinalResult())
-        words.extend(final_res.get("result") or [])
-
-    return [w for w in words if str(w.get("word", "")).strip()]
+    with _INFERENCE_LOCK:
+        segments, _info = model.transcribe(
+            str(wav_path),
+            word_timestamps=True,
+            vad_filter=True,
+            beam_size=5,
+            no_speech_threshold=0.6,
+        )
+        for segment in segments:
+            for word in getattr(segment, "words", None) or []:
+                text = str(getattr(word, "word", "") or "").strip()
+                if text:
+                    words.append({
+                        "word": text,
+                        "start": float(getattr(word, "start", 0.0) or 0.0),
+                        "end": float(getattr(word, "end", 0.0) or 0.0),
+                    })
+    return words
 
 
 def _group_words_into_captions(words: list[dict], is_vertical: bool) -> list[dict]:
@@ -245,13 +237,13 @@ def burn_dialogue_subtitles(
     *,
     mute_audio: bool = False,
 ) -> bool:
-    """Transcribe dialogue offline with Vosk and overlay burned-in PNG captions."""
+    """Transcribe dialogue offline with Whisper and overlay burned-in PNG captions."""
     source, output = Path(input_video), Path(output_video)
     output.parent.mkdir(parents=True, exist_ok=True)
     has_audio, width, height = _probe_video(source)
     is_vertical = height > width
 
-    with tempfile.TemporaryDirectory(prefix="vosk-subs-", dir=str(output.parent)) as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="whisper-subs-", dir=str(output.parent)) as temp_dir:
         temp_path = Path(temp_dir)
         captions: list[dict] = []
 
@@ -261,18 +253,21 @@ def burn_dialogue_subtitles(
                 _run([
                     "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                     "-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
+                    "-af", "dialoguenhance=original=0.25:enhance=2:voice=8,"
+                           "highpass=f=80,lowpass=f=7800,afftdn=nr=12:nf=-25,"
+                           "acompressor=threshold=-24dB:ratio=3:attack=5:release=80",
                     "-c:a", "pcm_s16le", str(wav_path),
                 ])
 
                 if wav_path.exists() and wav_path.stat().st_size > 1600:
                     words = _transcribe_words(wav_path)
                     captions = _group_words_into_captions(words, is_vertical=is_vertical)
-                    print(f"Vosk produced {len(captions)} caption segments", file=sys.stderr, flush=True)
+                    print(f"Whisper produced {len(captions)} caption segments", file=sys.stderr, flush=True)
                 else:
                     print("WARNING: extracted audio stream is empty; skipping subtitles", file=sys.stderr, flush=True)
             except Exception as exc:
                 print(
-                    f"WARNING: Vosk transcription skipped: {type(exc).__name__}: {exc}",
+                    f"WARNING: Whisper transcription skipped: {type(exc).__name__}: {exc}",
                     file=sys.stderr,
                     flush=True,
                 )
