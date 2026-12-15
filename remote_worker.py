@@ -111,6 +111,11 @@ def join_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     voiceover = job_dir / files["voiceover"] if files.get("voiceover") else None
     stitched = job_dir / "stitched.mp4"
     output = job_dir / "joined.mp4"
+    output_format = str(options.get("output_format") or "").strip().lower()
+    format_dimensions = {"t": (1080, 1920), "yt": (1920, 1080)}
+    if output_format and output_format not in format_dimensions:
+        raise ValueError("output_format must be 't' or 'yt'.")
+    width, height = format_dimensions.get(output_format, (None, None))
     if options.get("dissolve"):
         stitch_clips_with_dissolve(
             clips, stitched,
@@ -118,6 +123,8 @@ def join_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             fps=int(options.get("fps", 30)),
             voiceover_path=voiceover,
             mute_audio=False,
+            width=width,
+            height=height,
         )
     else:
         stitch_clips_fast(clips, stitched, voiceover_path=voiceover)
