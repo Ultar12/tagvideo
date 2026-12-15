@@ -53,7 +53,7 @@ def burn_dialogue_subtitles(input_video: str | Path, output_video: str | Path, *
             # Lazy import avoids loading the ASR runtime for non-join worker jobs.
             from faster_whisper import WhisperModel
 
-            model_size = os.getenv("WHISPER_MODEL", "tiny").strip() or "tiny"
+            model_size = os.getenv("WHISPER_MODEL", "base.en").strip() or "base.en"
             cache_dir = os.getenv("WHISPER_CACHE_DIR", "/app/model_cache")
             hf_token = os.getenv("HF_TOKEN", "").strip() or None
             language = os.getenv("WHISPER_LANGUAGE", "en").strip() or None
@@ -92,6 +92,9 @@ def burn_dialogue_subtitles(input_video: str | Path, output_video: str | Path, *
             if subtitles:
                 subtitles_path = output.parent / f"{output.stem}.captions.srt"
                 subtitles_path.write_text("\n".join(subtitles), encoding="utf-8")
+                print(f"Subtitle transcription produced {len(subtitles)} caption segments", flush=True)
+            else:
+                print("WARNING: subtitle transcription produced zero caption segments", flush=True)
         except Exception as exc:
             print(
                 f"WARNING: subtitle transcription skipped: {type(exc).__name__}: {exc}",
