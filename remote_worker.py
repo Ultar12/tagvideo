@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 
 from renderer import render_scene_clip, stitch_clips_chunked, finalize_youtube_video
-from video_stitcher import stitch_clips_fast, stitch_clips_with_dissolve
+from video_stitcher import stitch_clips_join
 from subtitle_generator import burn_dialogue_subtitles
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
@@ -103,7 +103,7 @@ def edit_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
 
 
 def join_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
-    """Join clips, burn dialogue subtitles, and optionally silence the final result."""
+    """Join clips in action/story mode, then burn dialogue subtitles."""
     names = files.get("clips") or []
     if len(names) < 2:
         raise RuntimeError("join requires at least two video clips")
@@ -112,22 +112,30 @@ def join_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     stitched = job_dir / "stitched.mp4"
     output = job_dir / "joined.mp4"
     output_format = str(options.get("output_format") or "").strip().lower()
-    format_dimensions = {"t": (1080, 1920), "yt": (1920, 1080)}
+    format_dimensions = {
+        "t": (2160, 3840),
+        "yt": (3840, 2160),
+    }
     if output_format and output_format not in format_dimensions:
         raise ValueError("output_format must be 't' or 'yt'.")
     width, height = format_dimensions.get(output_format, (None, None))
-    if options.get("dissolve"):
-        stitch_clips_with_dissolve(
-            clips, stitched,
-            trans_dur=float(options.get("transition_seconds", 0.40)),
-            fps=int(options.get("fps", 30)),
-            voiceover_path=voiceover,
-            mute_audio=False,
-            width=width,
-            height=height,
-        )
-    else:
-        stitch_clips_fast(clips, stitched, voiceover_path=voiceover)
+    mode = str(options.get("mode") or ("story" if options.get("dissolve") else "action")).strip().lower()
+    if mode not in {"action", "story"}:
+        raise ValueError("mode must be 'action' or 'story'.")
+    default_duration = 0.70 if mode == "story" else 0.60
+    stitch_clips_join(
+        clips,
+        stitched,
+        mode=mode,
+        trans_dur=float(options.get("transition_seconds", default_duration)),
+        fps=int(options.get("fps", 30)),
+        voiceover_path=voiceover,
+        # Keep source audio through stitching so subtitle transcription still
+        # sees the original dialogue; burn_dialogue_subtitles mutes afterward.
+        mute_audio=False,
+        width=width,
+        height=height,
+    )
     burn_dialogue_subtitles(
         stitched, output, mute_audio=bool(options.get("mute_audio", False)),
     )
