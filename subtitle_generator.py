@@ -54,7 +54,14 @@ def burn_dialogue_subtitles(input_video: str | Path, output_video: str | Path, *
 
         model_size = os.getenv("WHISPER_MODEL", "small").strip() or "small"
         cache_dir = os.getenv("WHISPER_CACHE_DIR", "/app/model_cache")
-        model = WhisperModel(model_size, device="cpu", compute_type="int8", download_root=cache_dir)
+        hf_token = os.getenv("HF_TOKEN", "").strip() or None
+        model = WhisperModel(
+            model_size,
+            device="cpu",
+            compute_type="int8",
+            download_root=cache_dir,
+            token=hf_token,
+        )
         segments, _info = model.transcribe(
             str(source), beam_size=5, vad_filter=True, condition_on_previous_text=False,
         )
