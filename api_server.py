@@ -91,12 +91,15 @@ def create_job():
         return jsonify({"error": "an input file is required"}), 400
     options = json.loads(request.form.get("options") or "{}")
     if operation == "render":
-        images = [name for field, name in saved.items() if field.startswith("image")]
-        if not images:
+        media = [
+            name for field, name in saved.items()
+            if field.startswith("image") or field.startswith("media")
+        ]
+        if not media:
             shutil.rmtree(directory, ignore_errors=True)
-            return jsonify({"error": "render requires at least one image file"}), 400
-        saved["input"] = images[0]
-        options["images"] = images
+            return jsonify({"error": "render requires at least one image or video file"}), 400
+        saved["input"] = media[0]
+        options["media"] = media
     if operation == "join":
         clips = [name for field, name in saved.items() if field.startswith("clip")]
         if len(clips) < 2:

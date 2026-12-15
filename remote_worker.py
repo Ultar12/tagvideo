@@ -32,7 +32,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     duration = max(1.0, float(options.get("duration_per_image", 4.0)))
     fps = 30
     clips = []
-    inputs = options.get("images") or [source.name]
+    inputs = options.get("media") or options.get("images") or [source.name]
     motion = str(options.get("script", "")).lower()
     if "zoom out" in motion or "zoom-out" in motion:
         action = "reveal_zoom_out"
@@ -47,8 +47,6 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     duration = min(duration, max_seconds / max(1, len(inputs)))
     for index, name in enumerate(inputs):
         image = job_dir / str(name)
-        if image.suffix.lower() not in IMAGE_EXTS:
-            raise RuntimeError("render requires image inputs")
         clip = job_dir / f"scene_{index:04d}.mp4"
         render_scene_clip(
             scene={"duration": duration, "pace": options.get("pace", pace), "action": action},
@@ -60,11 +58,33 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         clips, str(job_dir), width=int(options.get("width", 3840)),
         height=int(options.get("height", 2160)), fps=fps,
     )
+    audio_path = None
     audio_name = files.get("audio")
     if audio_name:
-        finalize_youtube_video(silent, str(job_dir / audio_name), str(job_dir / "missing.ass"), str(output), burn_subtitles=False)
+        audio_path = str(job_dir / audio_name)
+    elif options.get("keep_source_audio"):
+        if len(inputs) != 1 or source.suffix.lower() in IMAGE_EXTS:
+            raise RuntimeError("Keep original audio requires one video clip.")
+        extracted_audio = job_dir / "source_audio.wav"
+        run_ffmpeg([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(source), "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000",
+            "-c:a", "pcm_s16le", str(extracted_audio),
+        ])
+        audio_path = str(extracted_audio)
+
+    combined = job_dir / "with_audio.mp4"
+    finalize_youtube_video(
+        silent,
+        audio_path,
+        str(job_dir / "missing.ass"),
+        str(combined),
+        burn_subtitles=False,
+    )
+    if options.get("voiceover") and audio_path:
+        burn_dialogue_subtitles(str(combined), str(output), mute_audio=False)
     else:
-        finalize_youtube_video(silent, None, str(job_dir / "missing.ass"), str(output), burn_subtitles=False)
+        combined.replace(output)
     return output
 
 
