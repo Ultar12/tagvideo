@@ -49,32 +49,51 @@ def burn_dialogue_subtitles(input_video: str | Path, output_video: str | Path, *
     subtitles_path: Path | None = None
 
     if has_audio:
-        # Lazy import avoids loading the ASR runtime for non-join worker jobs.
-        from faster_whisper import WhisperModel
+        try:
+            # Lazy import avoids loading the ASR runtime for non-join worker jobs.
+            from faster_whisper import WhisperModel
 
-        model_size = os.getenv("WHISPER_MODEL", "small").strip() or "small"
-        cache_dir = os.getenv("WHISPER_CACHE_DIR", "/app/model_cache")
-        hf_token = os.getenv("HF_TOKEN", "").strip() or None
-        model = WhisperModel(
-            model_size,
-            device="cpu",
-            compute_type="int8",
-            download_root=cache_dir,
-            use_auth_token=hf_token,
-        )
-        segments, _info = model.transcribe(
-            str(source), beam_size=5, vad_filter=True, condition_on_previous_text=False,
-        )
-        subtitles: list[str] = []
-        for index, segment in enumerate(segments, start=1):
-            caption = _wrap_caption(segment.text)
-            if caption:
-                subtitles.append(
-                    f"{index}\n{_srt_time(segment.start)} --> {_srt_time(segment.end)}\n{caption}\n"
+            model_size = os.getenv("WHISPER_MODEL", "tiny").strip() or "tiny"
+            cache_dir = os.getenv("WHISPER_CACHE_DIR", "/app/model_cache")
+            hf_token = os.getenv("HF_TOKEN", "").strip() or None
+            model = WhisperModel(
+                model_size,
+                device="cpu",
+                compute_type="int8",
+                download_root=cache_dir,
+                use_auth_token=hf_token,
+            )
+
+            # Decode through the system FFmpeg first. This avoids PyAV failures on
+            # unusual MP4/AAC streams produced by the clip-joining step.
+            with tempfile.TemporaryDirectory(prefix="subtitle-audio-", dir=str(output.parent)) as temp_dir:
+                audio_path = Path(temp_dir) / "audio.wav"
+                _run([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
+                    "-c:a", "pcm_s16le", str(audio_path),
+                ])
+                segments, _info = model.transcribe(
+                    str(audio_path), beam_size=5, vad_filter=True,
+                    condition_on_previous_text=False,
                 )
-        if subtitles:
-            subtitles_path = output.parent / f"{output.stem}.captions.srt"
-            subtitles_path.write_text("\n".join(subtitles), encoding="utf-8")
+                subtitles: list[str] = []
+                for index, segment in enumerate(segments, start=1):
+                    caption = _wrap_caption(segment.text)
+                    if caption:
+                        subtitles.append(
+                            f"{index}\n{_srt_time(segment.start)} --> {_srt_time(segment.end)}\n{caption}\n"
+                        )
+            if subtitles:
+                subtitles_path = output.parent / f"{output.stem}.captions.srt"
+                subtitles_path.write_text("\n".join(subtitles), encoding="utf-8")
+        except Exception as exc:
+            print(
+                f"WARNING: subtitle transcription skipped: {type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            if os.getenv("SUBTITLE_STRICT", "0").strip().lower() in {"1", "true", "yes"}:
+                raise
 
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source)]
     if subtitles_path:
