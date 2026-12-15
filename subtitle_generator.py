@@ -56,6 +56,7 @@ def burn_dialogue_subtitles(input_video: str | Path, output_video: str | Path, *
             model_size = os.getenv("WHISPER_MODEL", "tiny").strip() or "tiny"
             cache_dir = os.getenv("WHISPER_CACHE_DIR", "/app/model_cache")
             hf_token = os.getenv("HF_TOKEN", "").strip() or None
+            language = os.getenv("WHISPER_LANGUAGE", "en").strip() or None
             model = WhisperModel(
                 model_size,
                 device="cpu",
@@ -73,10 +74,14 @@ def burn_dialogue_subtitles(input_video: str | Path, output_video: str | Path, *
                     "-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
                     "-c:a", "pcm_s16le", str(audio_path),
                 ])
-                segments, _info = model.transcribe(
-                    str(audio_path), beam_size=5, vad_filter=True,
-                    condition_on_previous_text=False,
-                )
+                transcribe_options = {
+                    "beam_size": 5,
+                    "vad_filter": False,
+                    "condition_on_previous_text": False,
+                }
+                if language:
+                    transcribe_options["language"] = language
+                segments, _info = model.transcribe(str(audio_path), **transcribe_options)
                 subtitles: list[str] = []
                 for index, segment in enumerate(segments, start=1):
                     caption = _wrap_caption(segment.text)
