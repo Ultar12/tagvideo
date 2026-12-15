@@ -4,7 +4,7 @@
 
 The authenticated `POST /v1/jobs` endpoint accepts `operation=join` for video clips and `operation=render` for image sequences. TG_TAG exposes video joining through `/edit`: use `/edit t` for 2160x3840 4K TikTok portrait or `/edit yt` for 3840x2160 4K YouTube landscape; bare `/edit` keeps the first clip's aspect ratio. Send 2 or more clips in order, optionally upload a music or voiceover track, then send `/done` for sharp action cuts or `/done story` for documentary pacing. Add `t`, `yt`, `tts`, or `mute` to `/done` as needed. The joined speech is automatically transcribed offline with Vosk and burned in as crisp white, outlined PNG captions along the bottom of the video. `/done mute` produces a silent video but still transcribes the original clip audio and burns in the subtitles. The finished video is returned to the Telegram chat.
 
-The first join after deployment downloads the offline `vosk-model-small-en-us-0.15` model into `./model_cache`; later jobs reuse it. No Hugging Face token or Whisper configuration is required. Ensure the EC2 instance has outbound internet access for the initial model download.
+Container startup automatically downloads and caches the offline `vosk-model-small-en-us-0.15` model in `./model_cache` before Gunicorn starts; later restarts reuse it. No Hugging Face token or Whisper configuration is required. Ensure the EC2 instance has outbound internet access for the initial model download. Set `VOSK_PRELOAD=0` only if you intentionally want to skip the startup preload.
 
 ## Three Termius setup steps
 
