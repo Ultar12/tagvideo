@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 from pathlib import Path
@@ -64,10 +65,11 @@ def _get_whisper_model(model_size: str, cache_dir: str) -> WhisperModel:
     if key not in _MODEL_CACHE:
         from faster_whisper import WhisperModel
 
-        hf_token = os.getenv("HF_TOKEN", "").strip()
-        if hf_token:
-            os.environ["HF_TOKEN"] = hf_token
+        # Strip stale/expired HF tokens so public Whisper models download anonymously
+        for env_key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN"):
+            os.environ.pop(env_key, None)
 
+        Path(cache_dir).mkdir(parents=True, exist_ok=True)
         _MODEL_CACHE[key] = WhisperModel(
             model_size,
             device="cpu",
@@ -162,15 +164,16 @@ def burn_dialogue_subtitles(
                     if subtitles:
                         subtitles_path = temp_path / f"{output.stem}.captions.srt"
                         subtitles_path.write_text("\n".join(subtitles), encoding="utf-8")
-                        print(f"Subtitle transcription produced {len(subtitles)} caption segments", flush=True)
+                        print(f"Subtitle transcription produced {len(subtitles)} caption segments", file=sys.stderr, flush=True)
                     else:
-                        print("WARNING: subtitle transcription produced zero caption segments", flush=True)
+                        print("WARNING: subtitle transcription produced zero caption segments", file=sys.stderr, flush=True)
                 else:
-                    print("WARNING: extracted audio stream is empty; skipping subtitles", flush=True)
+                    print("WARNING: extracted audio stream is empty; skipping subtitles", file=sys.stderr, flush=True)
 
             except Exception as exc:
                 print(
                     f"WARNING: subtitle transcription skipped: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
                     flush=True,
                 )
                 if os.getenv("SUBTITLE_STRICT", "0").strip().lower() in {"1", "true", "yes"}:
