@@ -1,0 +1,146 @@
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from beat_montage import build_single_video_beat_edit
+from remote_worker import render_job
+
+
+def _make_media(path: Path, source: str) -> None:
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", source,
+         "-c:a", "pcm_s16le", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if result.returncode:
+        raise AssertionError(result.stderr[-1000:])
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is required")
+class SingleVideoBeatEditTests(unittest.TestCase):
+    def test_single_video_keeps_full_duration_and_uses_hard_beat_cuts(self):
+        with tempfile.TemporaryDirectory(prefix="tagvideo-single-beat-") as temp_dir:
+            temp = Path(temp_dir)
+            video = temp / "source.mp4"
+            music = temp / "music.wav"
+            video_result = subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=19",
+                    "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(video_result.returncode, 0, video_result.stderr[-1000:])
+            _make_media(music, "sine=frequency=70:sample_rate=48000:duration=2.0")
+
+            with patch("beat_montage.detect_bass_beats", return_value=[1.03, 4.51, 9.04, 16.52]) as detect:
+                output = temp / "edited.mp4"
+                result = build_single_video_beat_edit(
+                    str(video),
+                    str(music),
+                    str(output),
+                    str(temp / "work"),
+                    music_speed=1.0,
+                    add_reverb=False,
+                    loop_audio=True,
+                    width=320,
+                    height=180,
+                    fps=15,
+                )
+
+            self.assertEqual(result["beat_cuts"], 4)
+            self.assertEqual(result["transition"], "hard-cut with beat-entry punch/flash")
+            detect.assert_called_once()
+            probe = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height",
+                    "-show_entries", "format=duration", "-of", "json", str(output),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr[-1000:])
+            metadata = json.loads(probe.stdout)
+            video_stream = next(stream for stream in metadata["streams"] if stream["codec_type"] == "video")
+            self.assertEqual((video_stream["width"], video_stream["height"]), (320, 180))
+            self.assertIn("audio", [stream["codec_type"] for stream in metadata["streams"]])
+            self.assertAlmostEqual(float(metadata["format"]["duration"]), 19.0, delta=0.2)
+
+    def test_worker_routes_single_video_to_full_duration_beat_editor(self):
+        with tempfile.TemporaryDirectory(prefix="tagvideo-worker-beat-") as temp_dir:
+            temp = Path(temp_dir)
+            video = temp / "source.mp4"
+            audio = temp / "music.mp3"
+            video.write_bytes(b"source video placeholder")
+            audio.write_bytes(b"music placeholder")
+            output = temp / "output.mp4"
+
+            def fake_editor(video_path, audio_path, output_path, **options):
+                Path(output_path).write_bytes(b"rendered")
+                return {"duration_sec": 19.0, "beat_cuts": 8}
+
+            with patch("remote_worker.build_single_video_beat_edit", side_effect=fake_editor) as editor:
+                result = render_job(
+                    temp,
+                    {"input": "source.mp4", "audio": "music.mp3"},
+                    {"media": ["source.mp4"], "single_video_beat_edit": True, "width": 1080, "height": 1920},
+                )
+
+            self.assertEqual(result, output)
+            self.assertEqual(output.read_bytes(), b"rendered")
+            editor.assert_called_once()
+            self.assertEqual(editor.call_args.args[:2], (str(video), str(audio)))
+            self.assertEqual(editor.call_args.kwargs["loop_audio"], True)
+
+    def test_worker_extracts_video_audio_for_beat_analysis_when_music_is_skipped(self):
+        with tempfile.TemporaryDirectory(prefix="tagvideo-source-audio-") as temp_dir:
+            temp = Path(temp_dir)
+            video = temp / "source.mp4"
+            video.write_bytes(b"video with audio placeholder")
+            output = temp / "output.mp4"
+
+            def fake_extract(command):
+                Path(command[-1]).write_bytes(b"extracted source audio")
+
+            def fake_editor(video_path, audio_path, output_path, **options):
+                Path(output_path).write_bytes(b"rendered full video")
+                return {"duration_sec": 19.0, "beat_cuts": 8}
+
+            with patch("remote_worker.run_ffmpeg", side_effect=fake_extract) as extract, patch(
+                "remote_worker.build_single_video_beat_edit", side_effect=fake_editor
+            ) as editor:
+                result = render_job(
+                    temp,
+                    {"input": "source.mp4"},
+                    {
+                        "media": ["source.mp4"],
+                        "single_video_beat_edit": True,
+                        "keep_source_audio": True,
+                        "width": 1080,
+                        "height": 1920,
+                    },
+                )
+
+            self.assertEqual(result, output)
+            extract.assert_called_once()
+            self.assertIn("source_audio.wav", extract.call_args.args[0][-1])
+            self.assertEqual(editor.call_args.args[1], str(temp / "source_audio.wav"))
+            self.assertFalse(editor.call_args.kwargs["loop_audio"])
+            self.assertEqual(editor.call_args.kwargs["music_speed"], 1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

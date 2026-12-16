@@ -16,7 +16,7 @@ from renderer import render_scene_clip, stitch_clips_chunked, finalize_youtube_v
 from video_stitcher import stitch_clips_join
 from subtitle_generator import burn_dialogue_subtitles
 from rhythm_sync import stitch_rhythm_movie
-from beat_montage import build_beat_montage
+from beat_montage import build_beat_montage, build_single_video_beat_edit
 from auto_caption import generate_ass_captions
 from photo_video import (
     SECONDS_PER_PHOTO,
@@ -100,6 +100,40 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             height=int(options.get("height", 1080)),
         )
         run_ffmpeg(command)
+        return output
+
+    if options.get("single_video_beat_edit") and len(inputs) == 1:
+        video_path = str(job_dir / str(inputs[0]))
+        if audio_name:
+            beat_audio_path = audio_path
+            loop_audio = True
+            music_speed = 0.88
+            add_reverb = True
+        elif options.get("keep_source_audio"):
+            beat_audio = job_dir / "source_audio.wav"
+            run_ffmpeg([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-i", video_path, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000",
+                "-c:a", "pcm_s16le", str(beat_audio),
+            ])
+            beat_audio_path = str(beat_audio)
+            loop_audio = False
+            music_speed = 1.0
+            add_reverb = False
+        else:
+            raise RuntimeError("Choose Music only or Skip audio to edit a single video on its detected beats.")
+        build_single_video_beat_edit(
+            video_path,
+            str(beat_audio_path),
+            str(output),
+            work_dir=str(job_dir / "single_video_beat_work"),
+            music_speed=music_speed,
+            add_reverb=add_reverb,
+            loop_audio=loop_audio,
+            width=int(options.get("width", 1920)),
+            height=int(options.get("height", 1080)),
+            fps=fps,
+        )
         return output
 
     motion = str(options.get("script", "")).lower()

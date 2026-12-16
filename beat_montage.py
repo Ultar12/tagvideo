@@ -323,6 +323,150 @@ def _render_beat_segment(
     _run(command, timeout=900)
 
 
+def _render_original_video_segment(
+    video_path: str,
+    output_path: str,
+    start_frame: int,
+    frame_count: int,
+    width: int,
+    height: int,
+    fps: int,
+) -> None:
+    """Render a sequential source-video range with a sharp beat-entry punch."""
+    start = start_frame / fps
+    zoom = (
+        f"1+0.10*if(lt(t,0.16),1-t/0.16,0)"
+    )
+    vf = (
+        f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={width}:{height},"
+        f"scale=w='trunc({width}*({zoom})/2)*2':"
+        f"h='trunc({height}*({zoom})/2)*2':eval=frame,"
+        f"crop={width}:{height}:x='(iw-ow)/2':y='(ih-oh)/2',"
+        "eq=brightness='if(lt(t,0.04),0.20,0)':eval=frame,"
+        f"fps={fps},setsar=1,settb=AVTB,format=yuv420p"
+    )
+    _run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-ss", f"{start:.6f}", "-i", video_path,
+        "-an", "-vf", vf, "-frames:v", str(frame_count),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-r", str(fps), output_path,
+    ], timeout=900)
+
+
+def build_single_video_beat_edit(
+    video_path: str,
+    audio_path: str,
+    output_video: str,
+    work_dir: str = "temp_single_video_beat_edit",
+    *,
+    music_speed: float = 0.88,
+    add_reverb: bool = True,
+    loop_audio: bool = True,
+    width: int = 1080,
+    height: int = 1920,
+    fps: int = 30,
+) -> dict:
+    """Cut one full-length video at analyzed bass beats with hard-cut punch effects.
+
+    The video is consumed in chronological order exactly once: beat boundaries
+    split and rejoin the source rather than selecting short excerpts or looping
+    a five-second scene. Output duration follows the complete source video.
+    """
+    if not 1 <= fps <= 60:
+        raise ValueError("Output frame rate must be between 1 and 60 FPS.")
+    if width < 2 or height < 2:
+        raise ValueError("Output dimensions must be at least 2 pixels.")
+    total_duration = _get_duration(video_path)
+    work = Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+
+    prepared_audio = work / "prepared_audio.m4a"
+    if loop_audio or music_speed != 1.0 or add_reverb:
+        prepare_music_track(audio_path, str(prepared_audio), music_speed, add_reverb)
+    else:
+        _run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-i", audio_path, "-vn", "-af", "aresample=48000",
+            "-c:a", "aac", "-b:a", "256k", "-ar", "48000", str(prepared_audio),
+        ], timeout=900)
+
+    timeline_audio = work / "timeline_audio.m4a"
+    fit_audio_command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    if loop_audio:
+        fit_audio_command.extend(["-stream_loop", "-1"])
+    fit_audio_command.extend([
+        "-i", str(prepared_audio), "-vn", "-af", "aresample=48000,apad",
+        "-t", f"{total_duration:.6f}", "-c:a", "aac", "-b:a", "256k",
+        "-ar", "48000", str(timeline_audio),
+    ])
+    _run(fit_audio_command, timeout=900)
+    beats = detect_bass_beats(str(timeline_audio))
+
+    total_frames = max(1, round(total_duration * fps))
+    beat_frames = sorted({
+        round(beat * fps)
+        for beat in beats
+        if 0.5 <= beat < total_duration - 0.25
+        and 0 < round(beat * fps) < total_frames
+    })
+    boundaries = [0, *beat_frames, total_frames]
+    segments: list[Path] = []
+    labels: list[str] = []
+    for index, (start_frame, end_frame) in enumerate(zip(boundaries, boundaries[1:])):
+        frame_count = end_frame - start_frame
+        if frame_count <= 0:
+            continue
+        segment_path = work / f"source_segment_{index:04d}.mp4"
+        _render_original_video_segment(
+            video_path,
+            str(segment_path),
+            start_frame,
+            frame_count,
+            width,
+            height,
+            fps,
+        )
+        segments.append(segment_path)
+        labels.append(f"v{len(labels)}")
+    if not segments:
+        raise RuntimeError("Could not render any source-video segments.")
+
+    silent_video = work / "video_hard_cuts.mp4"
+    concat_filters = [
+        f"[{index}:v]setpts=PTS-STARTPTS,fps={fps},setsar=1,format=yuv420p[{label}]"
+        for index, label in enumerate(labels)
+    ]
+    joined_inputs = "".join(f"[{label}]" for label in labels)
+    concat_filters.append(f"{joined_inputs}concat=n={len(labels)}:v=1:a=0[vout]")
+    ffmpeg_inputs = [part for segment in segments for part in ("-i", str(segment))]
+    _run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        *ffmpeg_inputs, "-filter_complex", ";".join(concat_filters),
+        "-map", "[vout]", "-an", "-c:v", "libx264", "-preset", "fast",
+        "-crf", "18", "-pix_fmt", "yuv420p", str(silent_video),
+    ], timeout=1800)
+
+    output_command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(silent_video)]
+    if loop_audio:
+        output_command.extend(["-stream_loop", "-1"])
+    output_command.extend([
+        "-i", str(timeline_audio), "-map", "0:v:0", "-map", "1:a:0",
+        "-t", f"{total_duration:.6f}", "-c:v", "copy", "-c:a", "copy",
+        "-movflags", "+faststart", output_video,
+    ])
+    _run(output_command, timeout=900)
+    return {
+        "output": output_video,
+        "duration_sec": round(total_duration, 2),
+        "beat_cuts": len(beat_frames),
+        "beats": beats,
+        "cut_mode": "bass",
+        "transition": "hard-cut with beat-entry punch/flash",
+    }
+
+
 def build_beat_montage(
     media_files: list[str],
     music_path: str,
