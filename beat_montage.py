@@ -415,9 +415,10 @@ def build_single_video_beat_edit(
         "-ar", "48000", str(timeline_audio),
     ])
     _run(fit_audio_command, timeout=900)
-    # Favor strong accented hits rather than cutting on every kick. This gives
-    # the edit the deliberate roughly one-second-plus pacing of the reference.
-    beats = detect_bass_beats(str(timeline_audio), min_gap_sec=1.2, sensitivity=0.90)
+    # Preserve the original single-video beat-study behavior: analyze the full
+    # bass rhythm and cut on the detected beat boundaries. The old sparse
+    # 1.2-second filter made a single video look almost uncut.
+    beats = detect_bass_beats(str(timeline_audio))
 
     total_frames = max(1, round(total_duration * fps))
     beat_frames = sorted({
