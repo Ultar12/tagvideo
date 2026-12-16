@@ -72,11 +72,13 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                 audio_path,
                 str(output),
                 work_dir=str(job_dir / "beat_work"),
+                music_speed=float(options.get("beat_speed", 0.88)),
                 width=int(options.get("width", 1920)),
                 height=int(options.get("height", 1080)),
                 fps=fps,
-                cut_mode="motif",
+                cut_mode="bass",
                 subtitle_path=subtitle_path,
+                clean_cuts=bool(options.get("clean_cuts", False)),
             )
             return output
 

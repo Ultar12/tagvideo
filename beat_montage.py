@@ -129,19 +129,20 @@ def detect_bass_beats(
         and flux[index] >= flux[index - 1]
         and flux[index] > flux[index + 1]
     ]
-    # Within a kick-sized neighborhood retain the strongest hit. This avoids
-    # rapid-fire cuts on bass texture while still allowing genuine half-beat
-    # kick patterns through.
+    # Rank all qualified peaks globally, then suppress only nearby duplicates.
+    # This deliberately does not take every Nth beat or the first MAX_BEATS:
+    # the selected set is the strongest musical impacts across the whole song.
+    ranked = sorted(candidates, key=lambda index: float(flux[index]), reverse=True)
     selected: list[int] = []
-    for index in candidates:
-        if selected and index - selected[-1] < min_gap_frames:
-            if flux[index] > flux[selected[-1]]:
-                selected[-1] = index
-        else:
+    for index in ranked:
+        if all(abs(index - previous) >= min_gap_frames for previous in selected):
             selected.append(index)
+        if len(selected) >= MAX_BEATS:
+            break
+    selected.sort()
     return [
         round(index * hop / sample_rate, 3)
-        for index in selected[:MAX_BEATS]
+        for index in selected
         if index * hop / sample_rate >= 0.6
     ]
 
@@ -635,6 +636,7 @@ def build_beat_montage(
     fps: int = 30,
     cut_mode: str = "bass",
     subtitle_path: str | None = None,
+    clean_cuts: bool = False,
 ) -> dict:
     """Build a mixed-media montage synced to one uninterrupted music track."""
     if not media_files:
@@ -699,7 +701,18 @@ def build_beat_montage(
         segment_durations.append(render_duration)
 
     silent_path = work / "video_silent.mp4"
-    if len(segment_paths) <= 32:
+    if clean_cuts:
+        concat_list = work / "clean_segments.txt"
+        with concat_list.open("w", encoding="utf-8") as list_file:
+            for path in segment_paths:
+                escaped_path = str(Path(path).resolve()).replace("'", "'\\''")
+                list_file.write(f"file '{escaped_path}'\n")
+        _run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "concat", "-safe", "0", "-i", str(concat_list),
+            "-c", "copy", "-movflags", "+faststart", str(silent_path),
+        ], timeout=1800)
+    elif len(segment_paths) <= 32:
         # Overlap each rendered shot with the next one using FFmpeg xfade.
         # This is the important difference from the old concat-only path:
         # transitions blend real frames instead of fading independent clips to
