@@ -216,17 +216,20 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
     size = max(12, int(font_size))
     estimated_chars = int(width / max(1.0, size * 0.55))
     max_line_chars = max(24, min(52 if width >= int(playres_height) else 38, estimated_chars))
-    for cue in cue_list:
+    # Whisper can occasionally return adjacent word groups whose padded end
+    # times overlap. Clamp each cue against the next cue so two subtitle
+    # events are never visible at the same time.
+    adjusted: list[tuple[float, float, str]] = []
+    for index, cue in enumerate(cue_list):
         start = max(0.0, float(cue.start))
         end = max(start + 0.08, float(cue.end))
         caption_text = _wrap_caption_text(cue.text, max_line_chars=max_line_chars)
-        if "\n" not in caption_text:
-            # ASS alignment 2 anchors the bottom of the text block. Without a
-            # reserved first line, one-line captions sit lower than captions
-            # that wrap to two lines, which looks like the subtitle is jumping.
-            # Add an empty first line so every cue uses the same two-line box
-            # while keeping the spoken text on the same baseline.
-            caption_text = "\n" + caption_text
+        if index + 1 < len(cue_list):
+            next_start = max(0.0, float(cue_list[index + 1].start))
+            if next_start < end:
+                end = max(start + 0.08, next_start - 0.02)
+        adjusted.append((start, end, caption_text))
+    for start, end, caption_text in adjusted:
         lines.append(
             f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{_ass_text(caption_text)}"
         )
