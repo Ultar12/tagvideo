@@ -338,7 +338,9 @@ def _render_original_video_segment(
 ) -> None:
     """Render a sequential source-video range, optionally smearing its first frames."""
     start = start_frame / fps
-    zoom = _escape_expr("1+0.10*if(lt(t,0.16),1-t/0.16,0)")
+    # Strong but smooth 100% -> 150% -> 100% push/pull. The cycle restarts
+    # within each beat segment so every beat gets a visible in/out motion.
+    zoom = _escape_expr("1+0.50*(0.5-0.5*cos(2*PI*t/0.9))")
     base = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
         f"crop={width}:{height},"
@@ -434,16 +436,14 @@ def build_single_video_beat_edit(
     segments: list[Path] = []
     labels: list[str] = []
     segment_durations: list[float] = []
-    transition_frames = max(1, round(0.18 * fps))
     for index, (start_frame, end_frame) in enumerate(zip(boundaries, boundaries[1:])):
         frame_count = end_frame - start_frame
         if frame_count <= 0:
             continue
         segment_path = work / f"source_segment_{index:04d}.mp4"
-        # Give every non-final segment a short tail from the next source range;
-        # xfade consumes that tail, keeping the final duration aligned with the
-        # original source instead of shortening it at every transition.
-        rendered_frames = frame_count + (transition_frames if index < len(boundaries) - 2 else 0)
+        # Render exactly to the beat boundary. No overlap or transition frames:
+        # the edit uses clean hard cuts only.
+        rendered_frames = frame_count
         _render_original_video_segment(
             video_path,
             str(segment_path),
@@ -452,42 +452,23 @@ def build_single_video_beat_edit(
             width,
             height,
             fps,
-            motion_blur=index == 2,
+            motion_blur=False,
         )
         segments.append(segment_path)
-        labels.append(f"v{len(labels)}")
         segment_durations.append(rendered_frames / fps)
     if not segments:
         raise RuntimeError("Could not render any source-video segments.")
 
     silent_video = work / "video_hard_cuts.mp4"
-    concat_filters = [
-        f"[{index}:v]setpts=PTS-STARTPTS,fps={fps},setsar=1,format=yuv420p[{label}]"
-        for index, label in enumerate(labels)
-    ]
-    transition_cycle = [
-        "fade", "wipeleft", "wiperight", "slideleft", "slideright",
-        "circleopen", "circleclose", "smoothleft", "smoothright",
-        "radial", "vertopen", "horzclose",
-    ]
-    current = labels[0]
-    running_duration = segment_durations[0]
-    for index in range(1, len(labels)):
-        duration = min(0.18, segment_durations[index] * 0.25, running_duration * 0.25)
-        next_label = f"xf{index}"
-        transition = transition_cycle[(index - 1) % len(transition_cycle)]
-        concat_filters.append(
-            f"[{current}][{labels[index]}]xfade=transition={transition}:duration={duration:.3f}:"
-            f"offset={max(0.0, running_duration - duration):.3f}[{next_label}]"
-        )
-        current = next_label
-        running_duration = running_duration - duration + segment_durations[index]
-    ffmpeg_inputs = [part for segment in segments for part in ("-i", str(segment))]
+    concat_list = work / "source_segments.txt"
+    with concat_list.open("w", encoding="utf-8") as list_file:
+        for segment in segments:
+            escaped_path = str(segment.resolve()).replace("'", "'\\''")
+            list_file.write(f"file '{escaped_path}'\n")
     _run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-        *ffmpeg_inputs, "-filter_complex", ";".join(concat_filters),
-        "-map", f"[{current}]", "-an", "-c:v", "libx264", "-preset", "fast",
-        "-crf", "18", "-pix_fmt", "yuv420p", str(silent_video),
+        "-f", "concat", "-safe", "0", "-i", str(concat_list),
+        "-c", "copy", "-movflags", "+faststart", str(silent_video),
     ], timeout=1800)
 
     output_command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(silent_video)]
@@ -505,7 +486,7 @@ def build_single_video_beat_edit(
         "beat_cuts": len(beat_frames),
         "beats": beats,
         "cut_mode": "bass",
-        "transition": "varied beat transitions with one brief motion-blur smear",
+        "transition": "clean hard cuts",
     }
 
 
