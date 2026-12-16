@@ -16,7 +16,11 @@ from renderer import render_scene_clip, stitch_clips_chunked, finalize_youtube_v
 from video_stitcher import stitch_clips_join
 from subtitle_generator import burn_dialogue_subtitles
 from rhythm_sync import stitch_rhythm_movie
-from beat_montage import build_beat_montage, build_single_video_beat_edit
+from beat_montage import (
+    build_beat_montage,
+    build_mixed_media_montage,
+    build_single_video_beat_edit,
+)
 from auto_caption import generate_ass_captions
 from photo_video import (
     SECONDS_PER_PHOTO,
@@ -100,6 +104,37 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             height=int(options.get("height", 1080)),
         )
         run_ffmpeg(command)
+        return output
+
+    # Mixed albums need a different timeline from beat montage: beat-sized
+    # excerpts were repeatedly reopening the same video and effectively cut
+    # source clips in half. Keep each video item in full chronological order,
+    # then use varied safe xfades only at item boundaries.
+    if audio_name and not options.get("voiceover") and len(inputs) > 1:
+        max_seconds = max(1.0, float(options.get("max_output_seconds", 60.0)))
+        subtitle_path = None
+        if captions_enabled:
+            candidate = job_dir / "audio_captions.ass"
+            subtitle_count = generate_ass_captions(
+                audio_path,
+                str(candidate),
+                playres_width=int(options.get("width", 3840)),
+                playres_height=int(options.get("height", 2160)),
+            )
+            if subtitle_count:
+                subtitle_path = str(candidate)
+        build_mixed_media_montage(
+            [str(job_dir / name) for name in inputs],
+            audio_path,
+            str(output),
+            work_dir=str(job_dir / "mixed_media_work"),
+            duration_per_image=duration,
+            max_output_seconds=max_seconds,
+            width=int(options.get("width", 3840)),
+            height=int(options.get("height", 2160)),
+            fps=fps,
+            subtitle_path=subtitle_path,
+        )
         return output
 
     if options.get("single_video_beat_edit") and len(inputs) == 1:

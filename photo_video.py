@@ -14,8 +14,8 @@ VIDEO_FPS = 24
 SECONDS_PER_PHOTO = 5.0
 TRANSITION_SECONDS = 1.2
 VIDEO_CRF = 18
-VIDEO_GAMMA = 1.12
-VIDEO_CONTRAST = 1.05
+VIDEO_GAMMA = 1.0
+VIDEO_CONTRAST = 1.0
 
 # Keep the complete image visible, then vary transitions between consecutive images.
 XFADE_TRANSITIONS = (
@@ -93,12 +93,9 @@ def build_photo_video_ffmpeg_command(
     zoom_frames = max(int(round(seconds_per_photo * VIDEO_FPS)) - 1, 1)
     transition_sequence = list(XFADE_TRANSITIONS)
     random.Random(len(image_paths) * 7919 + int(seconds_per_photo * 100)).shuffle(transition_sequence)
-    effect_filters = (
-        "null",
-        "colorbalance=rs=0.04:gs=0.02:bs=-0.02",
-        "colorbalance=rs=-0.02:gs=0.01:bs=0.05",
-        "unsharp=5:5:0.22:5:5:0",
-    )
+    # Keep source colors stable; alternating tints/sharpening looked like a
+    # flash between consecutive stills.
+    effect_filters = ("null",)
     for index in range(len(image_paths)):
         effect_filter = effect_filters[index % len(effect_filters)]
         filter_parts.append(

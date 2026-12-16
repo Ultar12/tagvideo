@@ -524,7 +524,9 @@ def build_beat_montage(
     intervals = [(boundaries[i], boundaries[i + 1]) for i in range(len(boundaries) - 1)]
     segment_paths: list[str] = []
     segment_durations: list[float] = []
-    effect_cycle = ["none", "warm", "cool", "soft"]
+    # Keep the picture stable. The old tint/sharpen cycle could read as a
+    # distracting flash when consecutive shots had different source colors.
+    effect_cycle = ["none"]
     random.Random(len(media_files) * 7919 + len(intervals)).shuffle(effect_cycle)
     # Actual picture-to-picture transitions; never dip to black between clips.
     transition_cycle = [
@@ -547,7 +549,7 @@ def build_beat_montage(
         _render_beat_segment(
             media, segment, render_duration, width, height, fps, clip_speed,
             clip_offset=(index // len(media_files)) * 1.5,
-            intro_tint=index == 1 and cut_mode == "bass",
+            intro_tint=False,
             effect=effect,
             transition="none",
         )
@@ -623,4 +625,118 @@ def build_beat_montage(
         "cut_mode": cut_mode,
         "detected_loop_sec": motif["loop_sec"] if motif else None,
         "pattern_confidence": motif["pattern_confidence"] if motif else None,
+    }
+
+
+def build_mixed_media_montage(
+    media_files: list[str],
+    music_path: str,
+    output_video: str,
+    work_dir: str = "temp_mixed_montage",
+    music_speed: float = 0.88,
+    add_reverb: bool = True,
+    duration_per_image: float = 5.0,
+    max_output_seconds: float = 60.0,
+    width: int = 1080,
+    height: int = 1920,
+    fps: int = 30,
+    subtitle_path: str | None = None,
+) -> dict:
+    """Render mixed photos and videos without shortening video source items.
+
+    Each video is rendered once, in chronological order, for its complete
+    usable duration (or until the soundtrack/output limit). Images occupy the
+    configured still duration. This avoids replacing a source video with
+    repeated short beat excerpts.
+    """
+    if not media_files:
+        raise ValueError("At least one photo or video is required.")
+    duration_per_image = max(0.5, float(duration_per_image))
+    max_output_seconds = max(1.0, float(max_output_seconds))
+    work = Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    master_audio = str(work / "master_audio.m4a")
+    audio_duration = prepare_music_track(music_path, master_audio, music_speed, add_reverb)
+    target_duration = min(audio_duration, max_output_seconds)
+
+    timeline: list[tuple[str, float]] = []
+    remaining = target_duration
+    for media in media_files:
+        if remaining <= 0.05:
+            break
+        if Path(media).suffix.lower() in IMAGE_EXTS:
+            item_duration = min(duration_per_image, remaining)
+        else:
+            item_duration = min(_get_duration(media), remaining)
+        if item_duration > 0.05:
+            timeline.append((media, item_duration))
+            remaining -= item_duration
+    if not timeline:
+        raise RuntimeError("Could not create a usable mixed-media timeline.")
+
+    segment_paths: list[str] = []
+    segment_durations: list[float] = []
+    for index, (media, item_duration) in enumerate(timeline):
+        segment = str(work / f"segment_{index:04d}.mp4")
+        is_image = Path(media).suffix.lower() in IMAGE_EXTS
+        _render_beat_segment(
+            media, segment, item_duration, width, height, fps,
+            clip_speed=0.85 if is_image else 1.0,
+            clip_offset=0.0, intro_tint=False, effect="none", transition="none",
+        )
+        segment_paths.append(segment)
+        segment_durations.append(item_duration)
+
+    silent_path = work / "video_silent.mp4"
+    inputs: list[str] = []
+    filters: list[str] = []
+    for index, path in enumerate(segment_paths):
+        inputs.extend(["-i", path])
+        filters.append(
+            f"[{index}:v]settb=AVTB,setpts=PTS-STARTPTS,fps={fps},format=yuv420p[v{index}]"
+        )
+    current = "v0"
+    running_duration = segment_durations[0]
+    transition_cycle = [
+        "fade", "wipeleft", "wiperight", "slideleft", "slideright",
+        "circleopen", "circleclose", "smoothleft", "smoothright",
+        "radial", "vertopen", "horzclose",
+    ]
+    for index in range(1, len(segment_paths)):
+        transition = transition_cycle[(index - 1) % len(transition_cycle)]
+        overlap = min(0.28, segment_durations[index] * 0.30, running_duration * 0.30)
+        output_label = f"xf{index}"
+        filters.append(
+            f"[{current}][v{index}]xfade=transition={transition}:duration={overlap:.3f}:"
+            f"offset={max(0.0, running_duration - overlap):.3f}[{output_label}]"
+        )
+        current = output_label
+        running_duration = running_duration - overlap + segment_durations[index]
+
+    _run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        *inputs, "-filter_complex", ";".join(filters), "-map", f"[{current}]",
+        "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(silent_path),
+    ], timeout=1800)
+
+    final_command = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-i", str(silent_path), "-i", master_audio,
+        "-map", "0:v:0", "-map", "1:a:0",
+    ]
+    if subtitle_path:
+        final_command.extend([
+            "-vf", f"ass=filename='{_escape_filter_path(subtitle_path)}'",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+        ])
+    else:
+        final_command.extend(["-c:v", "copy"])
+    final_command.extend(["-c:a", "copy", "-shortest", "-movflags", "+faststart", output_video])
+    _run(final_command, timeout=900)
+    return {
+        "output": output_video,
+        "duration_sec": round(min(running_duration, target_duration), 2),
+        "media_items": len(timeline),
+        "transition_count": max(0, len(timeline) - 1),
     }
