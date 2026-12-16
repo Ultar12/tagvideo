@@ -20,6 +20,10 @@ CAPTION_START_DELAY = 0.06
 CAPTION_END_PADDING = 0.10
 # Keep all local subtitle/transcription paths on the lightweight Whisper model.
 DEFAULT_MODEL_SIZE = "tiny"
+# Caption analysis should never hold a video request indefinitely on a long
+# soundtrack. Five minutes covers normal songs and voiceovers while keeping
+# CPU Whisper work bounded; the audio itself is still preserved in the output.
+MAX_TRANSCRIPTION_SECONDS = 300
 
 _MODEL = None
 _MODEL_LOCK = threading.Lock()
@@ -290,7 +294,8 @@ def transcribe_text(
     with _INFERENCE_LOCK:
         segments, info = model.transcribe(
             os.fspath(audio_path), language=language, word_timestamps=False,
-            vad_filter=True, beam_size=5, no_speech_threshold=0.6,
+            vad_filter=True, beam_size=1, best_of=1, temperature=0,
+            condition_on_previous_text=False, no_speech_threshold=0.6,
         )
         text = " ".join(str(getattr(segment, "text", "") or "").strip() for segment in segments)
     detected = getattr(info, "language", None)
@@ -319,7 +324,8 @@ def transcribe_caption_cues(
             process = subprocess.run(
                 [
                     "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                    "-i", source_path, "-vn", "-ac", "1", "-ar", "16000",
+                    "-t", str(MAX_TRANSCRIPTION_SECONDS), "-i", source_path,
+                    "-vn", "-ac", "1", "-ar", "16000",
                     "-af", "dialoguenhance=original=0.25:enhance=2:voice=8,"
                            "highpass=f=80,lowpass=f=7800,afftdn=nr=12:nf=-25,"
                            "acompressor=threshold=-24dB:ratio=3:attack=5:release=80",
@@ -332,12 +338,40 @@ def transcribe_caption_cues(
                 transcription_path = speech_path
 
         with _INFERENCE_LOCK:
+            # First run a cheap speech gate without word timestamps. Pure
+            # instrumental music normally produces no usable text here, so it
+            # exits before the more expensive timed-caption pass. A clear
+            # voice over quiet background music still produces text and moves
+            # on to the full word-timestamp transcription below.
+            speech_segments, _info = model.transcribe(
+                transcription_path,
+                language=language,
+                word_timestamps=False,
+                vad_filter=True,
+                beam_size=1,
+                best_of=1,
+                temperature=0,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.6,
+            )
+            speech_segments = list(speech_segments)
+            clear_speech = any(
+                str(getattr(segment, "text", "") or "").strip()
+                and float(getattr(segment, "no_speech_prob", 1.0) or 1.0) < 0.60
+                for segment in speech_segments
+            )
+            if not clear_speech:
+                return []
+
             segments, _info = model.transcribe(
                 transcription_path,
                 language=language,
                 word_timestamps=True,
                 vad_filter=True,
-                beam_size=5,
+                beam_size=1,
+                best_of=1,
+                temperature=0,
+                condition_on_previous_text=False,
                 no_speech_threshold=0.6,
             )
             for segment in segments:
