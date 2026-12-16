@@ -407,7 +407,12 @@ def build_beat_montage(
         filters: list[str] = []
         for index, path in enumerate(segment_paths):
             inputs.extend(["-i", path])
-            filters.append(f"[{index}:v]settb=AVTB,setpts=PTS-STARTPTS[v{index}]")
+            # xfade requires every input to have the same constant frame rate.
+            # Some image-derived MP4s can probe as 1/0 despite being encoded
+            # with a nominal output rate, so normalize the rate in the graph.
+            filters.append(
+                f"[{index}:v]settb=AVTB,setpts=PTS-STARTPTS,fps={fps},format=yuv420p[v{index}]"
+            )
         current = "v0"
         running_duration = segment_durations[0]
         for index in range(1, len(segment_paths)):
