@@ -279,9 +279,10 @@ def _render_beat_segment(
             f"scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},"
             f"{tint}{effect_filter},"
-            f"zoompan=z='min(1+0.04*on/{max(1, frame_count - 1)},1.04)':"
+            f"zoompan=z='1+0.30*sin(PI*on/{max(1, frame_count - 1)})':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={fps}"
-            f"{dip},setsar=1,fps={fps},settb=AVTB,format=yuv420p"
+            f"{dip},eq=brightness=0.12:enable='lt(t,0.07)',"
+            f"setsar=1,fps={fps},settb=AVTB,format=yuv420p"
         )
         command = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
@@ -299,7 +300,7 @@ def _render_beat_segment(
         # a cyclic excerpt selector. Clamp at the last usable source position
         # so the final beat segment is not accidentally wrapped to frame zero.
         start = min(max(0.0, clip_offset), max_offset) if max_offset else 0.0
-        zoom_amount = "0.08" if effect in {"punch", "warm"} else "0.03"
+        zoom_amount = "0.30" if effect in {"punch", "warm"} else "0.12"
         zoom = _escape_expr(f"1+{zoom_amount}*if(lt(t,0.22),pow(1-t/0.22,2),0)")
         shake_x = _escape_expr(
             f"max(0,min(in_w-{width},(in_w-{width})/2+6*sin(t*45)*"
@@ -346,6 +347,7 @@ def _render_original_video_segment(
         f"crop={width}:{height},"
         f"scale=w='trunc({width}*({zoom})/2)*2':h='trunc({height}*({zoom})/2)*2':eval=frame,"
         f"crop={width}:{height}:x='(iw-ow)/2':y='(ih-oh)/2',"
+        f"eq=brightness=0.12:enable='lt(t,0.07)',"
         f"fps={fps},setsar=1,settb=AVTB,format=yuv420p"
     )
     command = [
@@ -579,7 +581,7 @@ def _build_highlight_montage(
         inputs.extend(["-i", path])
         filters.append(f"[{index}:v]settb=AVTB,setpts=PTS-STARTPTS,fps={fps},format=yuv420p[v{index}]")
     current, running_duration = "v0", segment_durations[0]
-    transition_cycle = ["fade", "wipeleft", "wiperight", "slideleft", "slideright", "circleopen", "circleclose", "smoothleft", "smoothright", "radial", "vertopen", "horzclose"]
+    transition_cycle = ["zoomin", "smoothleft", "smoothright", "slideleft", "slideright"]
     for index in range(1, len(segment_paths)):
         duration = min(0.18, segment_durations[index] * 0.22, running_duration * 0.22)
         label = f"xf{index}"
@@ -653,11 +655,10 @@ def build_beat_montage(
     # distracting flash when consecutive shots had different source colors.
     effect_cycle = ["none"]
     random.Random(len(media_files) * 7919 + len(intervals)).shuffle(effect_cycle)
-    # Actual picture-to-picture transitions; never dip to black between clips.
+    # Reference-style transitions: fast zoom impact plus directional whip/slide
+    # motion. These are short beat accents, not slow slideshow dissolves.
     transition_cycle = [
-        "fade", "wipeleft", "wiperight", "slideleft", "slideright",
-        "circleopen", "circleclose", "smoothleft", "smoothright",
-        "radial", "vertopen", "horzclose",
+        "zoomin", "smoothleft", "smoothright", "slideleft", "slideright",
     ]
     effect_index = 0
     last_effect_start = -EFFECT_COOLDOWN_SECONDS
@@ -712,7 +713,7 @@ def build_beat_montage(
         running_duration = segment_durations[0]
         for index in range(1, len(segment_paths)):
             transition = transition_cycle[(index - 1) % len(transition_cycle)]
-            duration = min(0.28, segment_durations[index] * 0.30, running_duration * 0.30)
+            duration = min(0.20, segment_durations[index] * 0.30, running_duration * 0.30)
             offset = max(0.0, running_duration - duration)
             output_label = f"xf{index}"
             filters.append(
@@ -907,11 +908,7 @@ def build_mixed_media_montage(
 
     current = item_labels[0]
     running_duration = item_durations[0]
-    transition_cycle = [
-        "fade", "wipeleft", "wiperight", "slideleft", "slideright",
-        "circleopen", "circleclose", "smoothleft", "smoothright",
-        "radial", "vertopen", "horzclose",
-    ]
+    transition_cycle = ["zoomin", "smoothleft", "smoothright", "slideleft", "slideright"]
     for index in range(1, len(item_labels)):
         transition = transition_cycle[(index - 1) % len(transition_cycle)]
         overlap = min(0.28, item_durations[index] * 0.30, running_duration * 0.30)
