@@ -331,28 +331,37 @@ def _render_original_video_segment(
     width: int,
     height: int,
     fps: int,
+    motion_blur: bool = False,
 ) -> None:
-    """Render a sequential source-video range with a sharp beat-entry punch."""
+    """Render a sequential source-video range, optionally smearing its first frames."""
     start = start_frame / fps
-    zoom = (
-        f"1+0.10*if(lt(t,0.16),1-t/0.16,0)"
-    )
-    vf = (
+    base = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
         f"crop={width}:{height},"
-        f"scale=w='trunc({width}*({zoom})/2)*2':"
-        f"h='trunc({height}*({zoom})/2)*2':eval=frame,"
-        f"crop={width}:{height}:x='(iw-ow)/2':y='(ih-oh)/2',"
-        "eq=brightness='if(lt(t,0.04),0.20,0)':eval=frame,"
         f"fps={fps},setsar=1,settb=AVTB,format=yuv420p"
     )
-    _run([
+    command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-ss", f"{start:.6f}", "-i", video_path,
-        "-an", "-vf", vf, "-frames:v", str(frame_count),
+        "-an",
+    ]
+    if motion_blur and frame_count > 4:
+        filters = (
+            f"[0:v]{base},split=2[blur_source][clean_source];"
+            "[blur_source]trim=end_frame=4,setpts=PTS-STARTPTS,"
+            "tmix=frames=4:weights='1 1 1 1'[blurred];"
+            "[clean_source]trim=start_frame=4,setpts=PTS-STARTPTS[clean];"
+            "[blurred][clean]concat=n=2:v=1:a=0[vout]"
+        )
+        command.extend(["-filter_complex", filters, "-map", "[vout]"])
+    else:
+        command.extend(["-vf", base])
+    command.extend([
+        "-frames:v", str(frame_count),
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
         "-pix_fmt", "yuv420p", "-r", str(fps), output_path,
-    ], timeout=900)
+    ])
+    _run(command, timeout=900)
 
 
 def build_single_video_beat_edit(
@@ -368,11 +377,12 @@ def build_single_video_beat_edit(
     height: int = 1920,
     fps: int = 30,
 ) -> dict:
-    """Cut one full-length video at analyzed bass beats with hard-cut punch effects.
+    """Cut one full-length video at strong bass beats with mostly hard cuts.
 
     The video is consumed in chronological order exactly once: beat boundaries
     split and rejoin the source rather than selecting short excerpts or looping
-    a five-second scene. Output duration follows the complete source video.
+    a five-second scene. A single brief entry smear accents one cut, while the
+    output duration follows the complete source video.
     """
     if not 1 <= fps <= 60:
         raise ValueError("Output frame rate must be between 1 and 60 FPS.")
@@ -402,7 +412,9 @@ def build_single_video_beat_edit(
         "-ar", "48000", str(timeline_audio),
     ])
     _run(fit_audio_command, timeout=900)
-    beats = detect_bass_beats(str(timeline_audio))
+    # Favor strong accented hits rather than cutting on every kick. This gives
+    # the edit the deliberate roughly one-second-plus pacing of the reference.
+    beats = detect_bass_beats(str(timeline_audio), min_gap_sec=1.2, sensitivity=0.90)
 
     total_frames = max(1, round(total_duration * fps))
     beat_frames = sorted({
@@ -427,6 +439,7 @@ def build_single_video_beat_edit(
             width,
             height,
             fps,
+            motion_blur=index == 2,
         )
         segments.append(segment_path)
         labels.append(f"v{len(labels)}")
@@ -463,7 +476,7 @@ def build_single_video_beat_edit(
         "beat_cuts": len(beat_frames),
         "beats": beats,
         "cut_mode": "bass",
-        "transition": "hard-cut with beat-entry punch/flash",
+        "transition": "mostly hard cuts with one brief motion-blur smear",
     }
 
 

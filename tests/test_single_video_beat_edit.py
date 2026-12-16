@@ -60,8 +60,8 @@ class SingleVideoBeatEditTests(unittest.TestCase):
                 )
 
             self.assertEqual(result["beat_cuts"], 4)
-            self.assertEqual(result["transition"], "hard-cut with beat-entry punch/flash")
-            detect.assert_called_once()
+            self.assertEqual(result["transition"], "mostly hard cuts with one brief motion-blur smear")
+            detect.assert_called_once_with(str(temp / "work" / "timeline_audio.m4a"), min_gap_sec=1.2, sensitivity=0.90)
             probe = subprocess.run(
                 [
                     "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height",
