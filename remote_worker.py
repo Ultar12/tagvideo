@@ -220,6 +220,26 @@ def edit_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     return output
 
 
+def burn_subtitle_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
+    """Burn Heroku-generated ASS captions into a video without transcribing."""
+    source = job_dir / files["input"]
+    ass_path = job_dir / files["captions"]
+    if ass_path.suffix.lower() != ".ass":
+        raise ValueError("captions must be an ASS subtitle file")
+    output = job_dir / "captioned.mp4"
+    escaped_ass = str(ass_path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    run_ffmpeg([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-i", str(source),
+        "-vf", f"ass=filename='{escaped_ass}'",
+        "-map", "0:v:0", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-movflags", "+faststart", str(output),
+    ])
+    return output
+
+
 def subtitle_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     """Use the same Whisper, ASS, and FFmpeg subtitle path as TG_TAG/Heroku."""
     source = job_dir / files["input"]
@@ -332,6 +352,8 @@ def main() -> None:
         output = render_job(job_dir, spec["files"], spec.get("options") or {})
     elif operation == "subtitle":
         output = subtitle_job(job_dir, spec["files"], spec.get("options") or {})
+    elif operation == "burn_subtitle":
+        output = burn_subtitle_job(job_dir, spec["files"], spec.get("options") or {})
     elif operation == "upscale":
         output = upscale_job(job_dir, spec["files"], spec.get("options") or {})
     elif operation == "edit":

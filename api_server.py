@@ -73,8 +73,8 @@ def create_job():
     if not authorized():
         return jsonify({"error": "unauthorized"}), 401
     operation = (request.form.get("operation") or "").strip().lower()
-    if operation not in {"render", "subtitle", "upscale", "edit", "join"}:
-        return jsonify({"error": "operation must be render, subtitle, upscale, edit, or join"}), 400
+    if operation not in {"render", "subtitle", "burn_subtitle", "upscale", "edit", "join"}:
+        return jsonify({"error": "operation must be render, subtitle, burn_subtitle, upscale, edit, or join"}), 400
     job_id = uuid.uuid4().hex
     directory = ROOT / job_id
     directory.mkdir(parents=True)
@@ -89,6 +89,11 @@ def create_job():
     if "input" not in saved and operation not in {"render", "join"}:
         shutil.rmtree(directory, ignore_errors=True)
         return jsonify({"error": "an input file is required"}), 400
+    if operation == "burn_subtitle" and (
+        "captions" not in saved or Path(saved["captions"]).suffix.lower() != ".ass"
+    ):
+        shutil.rmtree(directory, ignore_errors=True)
+        return jsonify({"error": "burn_subtitle requires a captions ASS file"}), 400
     options = json.loads(request.form.get("options") or "{}")
     if operation == "render":
         media = [
