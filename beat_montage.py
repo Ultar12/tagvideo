@@ -484,6 +484,120 @@ def build_single_video_beat_edit(
     }
 
 
+def _find_highlight_offsets(
+    video_path: str,
+    *,
+    window_seconds: float = 0.85,
+    max_candidates: int = 48,
+) -> list[float]:
+    """Score motion peaks and return non-overlapping highlight start offsets."""
+    duration = _get_duration(video_path)
+    sample_fps, sample_width, sample_height = 8, 160, 90
+    result = subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", video_path,
+        "-an", "-vf", f"fps={sample_fps},scale={sample_width}:{sample_height},format=gray",
+        "-f", "rawvideo", "-pix_fmt", "gray", "-",
+    ], capture_output=True, check=False, timeout=900)
+    frame_size = sample_width * sample_height
+    if result.returncode or len(result.stdout) < frame_size * 2:
+        return [max(0.0, min(duration - window_seconds, index * window_seconds))
+                for index in range(max(1, min(max_candidates, int(duration / window_seconds))))]
+    frames = np.frombuffer(result.stdout, dtype=np.uint8)
+    frames = frames[: (frames.size // frame_size) * frame_size].reshape(-1, sample_height, sample_width)
+    motion = np.mean(np.abs(np.diff(frames.astype(np.float32), axis=0)), axis=(1, 2))
+    if motion.size == 0 or float(np.max(motion)) <= 0.0:
+        return [max(0.0, min(duration - window_seconds, index * window_seconds))
+                for index in range(max(1, min(max_candidates, int(duration / window_seconds))))]
+    order = np.argsort(motion)[::-1]
+    starts: list[float] = []
+    min_gap = max(0.45, window_seconds * 0.70)
+    for frame_index in order:
+        center = (float(frame_index) + 1.0) / sample_fps
+        start = max(0.0, min(duration - window_seconds, center - window_seconds / 2.0))
+        if all(abs(start - previous) >= min_gap for previous in starts):
+            starts.append(round(start, 3))
+        if len(starts) >= max_candidates:
+            break
+    return sorted(starts) or [0.0]
+
+
+def _build_highlight_montage(
+    media_files: list[str], master_audio: str, output_video: str, work: Path,
+    target_duration: float, beats: list[float], width: int, height: int, fps: int,
+    subtitle_path: str | None = None,
+) -> dict:
+    """Select motion highlights from videos and place them on music cuts."""
+    video_files = [media for media in media_files if Path(media).suffix.lower() not in IMAGE_EXTS]
+    highlight_offsets = {media: _find_highlight_offsets(media) for media in video_files}
+    # Motif detection can be too sparse for a multi-video highlight edit.
+    if len(beats) < 2:
+        beats = detect_bass_beats(master_audio)
+    cut_points = sorted({0.0, *(beat for beat in beats if 0.15 < beat < target_duration - 0.15), target_duration})
+    intervals = [(start, end) for start, end in zip(cut_points, cut_points[1:]) if end - start > 0.12]
+    if not intervals:
+        intervals = [(0.0, target_duration)]
+
+    plan: list[tuple[str, float, float]] = []
+    video_index = 0
+    for index, (start, end) in enumerate(intervals):
+        if video_files:
+            media = video_files[video_index % len(video_files)]
+            candidates = highlight_offsets[media]
+            offset = candidates[(video_index // len(video_files)) % len(candidates)]
+            video_index += 1
+        else:
+            media, offset = media_files[index % len(media_files)], 0.0
+        plan.append((media, end - start, offset))
+
+    segment_paths: list[str] = []
+    segment_durations: list[float] = []
+    for index, (media, base_duration, offset) in enumerate(plan):
+        overlap = min(0.18, base_duration * 0.22) if index else 0.0
+        segment_duration = base_duration + overlap
+        segment = str(work / f"highlight_{index:04d}.mp4")
+        is_image = Path(media).suffix.lower() in IMAGE_EXTS
+        if not is_image:
+            source_duration = _get_duration(media)
+            offset = min(max(0.0, offset), max(0.0, source_duration - segment_duration))
+        _render_beat_segment(
+            media, segment, segment_duration, width, height, fps,
+            clip_speed=1.0, clip_offset=offset if not is_image else 0.0,
+            intro_tint=False, effect="none", transition="none",
+        )
+        segment_paths.append(segment)
+        segment_durations.append(segment_duration)
+
+    inputs: list[str] = []
+    filters: list[str] = []
+    for index, path in enumerate(segment_paths):
+        inputs.extend(["-i", path])
+        filters.append(f"[{index}:v]settb=AVTB,setpts=PTS-STARTPTS,fps={fps},format=yuv420p[v{index}]")
+    current, running_duration = "v0", segment_durations[0]
+    transition_cycle = ["fade", "wipeleft", "wiperight", "slideleft", "slideright", "circleopen", "circleclose", "smoothleft", "smoothright", "radial", "vertopen", "horzclose"]
+    for index in range(1, len(segment_paths)):
+        duration = min(0.18, segment_durations[index] * 0.22, running_duration * 0.22)
+        label = f"xf{index}"
+        transition = transition_cycle[(index - 1) % len(transition_cycle)]
+        filters.append(f"[{current}][v{index}]xfade=transition={transition}:duration={duration:.3f}:offset={max(0.0, running_duration - duration):.3f}[{label}]")
+        current = label
+        running_duration = running_duration - duration + segment_durations[index]
+
+    silent = work / "highlight_silent.mp4"
+    _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *inputs,
+          "-filter_complex", ";".join(filters), "-map", f"[{current}]", "-an",
+          "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+          "-movflags", "+faststart", str(silent)], timeout=1800)
+    final = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+             "-i", str(silent), "-i", master_audio, "-map", "0:v:0", "-map", "1:a:0"]
+    if subtitle_path:
+        final.extend(["-vf", f"ass=filename='{_escape_filter_path(subtitle_path)}'", "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p"])
+    else:
+        final.extend(["-c:v", "copy"])
+    final.extend(["-c:a", "copy", "-shortest", "-movflags", "+faststart", output_video])
+    _run(final, timeout=900)
+    return {"output": output_video, "duration_sec": round(min(running_duration, target_duration), 2), "selected_highlights": len(plan), "transition_count": max(0, len(plan) - 1), "cut_mode": "music-beat-highlight"}
+
+
 def build_beat_montage(
     media_files: list[str],
     music_path: str,
@@ -675,6 +789,12 @@ def build_mixed_media_montage(
         beats = detect_bass_beats(master_audio)
     else:
         raise ValueError("cut_mode must be 'bass' or 'motif'.")
+
+    if len(media_files) > 1 and any(Path(media).suffix.lower() not in IMAGE_EXTS for media in media_files):
+        return _build_highlight_montage(
+            media_files, master_audio, output_video, work, target_duration, beats,
+            width, height, fps, subtitle_path,
+        )
 
     timeline: list[tuple[str, float]] = []
     remaining = target_duration
