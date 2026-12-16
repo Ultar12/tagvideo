@@ -1,4 +1,4 @@
-"""Voiceover-only word-timed ASS caption generation using faster-whisper."""
+"""Word-timed ASS caption generation for supplied audio tracks using faster-whisper."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from typing import Iterable
 
 
 MIN_WORDS_PER_CUE = 3
-MAX_WORDS_PER_CUE = 5
-MAX_CUE_SECONDS = 2.6
+MAX_WORDS_PER_CUE = 8
+MAX_CUE_SECONDS = 3.6
 PAUSE_BREAK_SECONDS = 0.65
 CAPTION_START_DELAY = 0.06
 CAPTION_END_PADDING = 0.10
@@ -94,13 +94,22 @@ def group_words_into_cues(
         ))
         current.clear()
 
-    for item in normalized:
+    def short_sentence_tail(start_index: int) -> bool:
+        """Allow a nearly complete sentence to keep its final words together."""
+        tail = 0
+        for future in normalized[start_index:]:
+            tail += 1
+            if future[2].endswith((".", "!", "?", "…")):
+                return tail <= 2
+        return False
+
+    for index, item in enumerate(normalized):
         if current:
             gap = item[0] - current[-1][1]
             duration = item[1] - current[0][0]
             sentence_end = current[-1][2].endswith((".", "!", "?", "…"))
             if (
-                len(current) >= max_words
+                (len(current) >= max_words and not short_sentence_tail(index))
                 or (gap >= pause_break and len(current) >= min_words)
                 or duration > max_duration
                 or (sentence_end and len(current) >= min_words)
@@ -109,7 +118,7 @@ def group_words_into_cues(
 
         current.append(item)
         if (
-            len(current) >= max_words
+            (len(current) >= max_words and not short_sentence_tail(index + 1))
             or (
                 len(current) >= min_words
                 and current[-1][2].endswith((".", "!", "?", "…"))
@@ -167,7 +176,7 @@ def write_ass_file(
     playres_width: int = 1920,
     playres_height: int = 1080,
     font_size: int = 54,
-    margin_v: int = 100,
+    margin_v: int = 48,
     outline: int = 3,
 ) -> int:
     """Write styled, bottom-centered ASS captions and return the cue count."""
@@ -176,7 +185,7 @@ def write_ass_file(
         return 0
 
     header = f"""[Script Info]
-Title: TG_TAG voiceover captions
+Title: TG_TAG audio captions
 ScriptType: v4.00+
 WrapStyle: 2
 ScaledBorderAndShadow: yes
@@ -191,7 +200,13 @@ Style: Default,DejaVu Sans,{max(12, int(font_size))},&H00FFFFFF,&H0000D7FF,&H000
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 """
     lines = [header.rstrip()]
-    max_line_chars = 30 if int(playres_height) > int(playres_width) else 42
+    # Size wrapping from the actual canvas instead of using a narrow fixed
+    # limit. This keeps captions to two balanced lines while using the width
+    # available on both portrait and landscape videos.
+    width = max(2, int(playres_width))
+    size = max(12, int(font_size))
+    estimated_chars = int(width / max(1.0, size * 0.55))
+    max_line_chars = max(24, min(52 if width >= int(playres_height) else 38, estimated_chars))
     for cue in cue_list:
         start = max(0.0, float(cue.start))
         end = max(start + 0.08, float(cue.end))
@@ -214,7 +229,7 @@ def _get_model():
             from faster_whisper import WhisperModel
         except ImportError as exc:
             raise RuntimeError(
-                "Voiceover captions require faster-whisper. Install the TG_TAG requirements."
+                "Audio captions require faster-whisper. Install the TG_TAG requirements."
             ) from exc
 
         model_size = os.environ.get("WHISPER_MODEL", DEFAULT_MODEL_SIZE).strip() or DEFAULT_MODEL_SIZE

@@ -43,11 +43,22 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     audio_path = str(job_dir / audio_name) if audio_name else None
 
     # This is the canonical TG_TAG slideshow path. Keep the exact same
-    # photo-video FFmpeg command, beat montage, and ASS voiceover handling in
+    # photo-video FFmpeg command, beat montage, and ASS audio-caption handling in
     # tagvideo so Heroku and tagvideo cannot drift apart.
     all_images = all(Path(str(name)).suffix.lower() in IMAGE_EXTS - {".bmp"} for name in inputs)
     if all_images:
         output = job_dir / "output.mp4"
+        subtitle_path = None
+        if audio_path and options.get("captions", True):
+            candidate = job_dir / "audio_captions.ass"
+            subtitle_count = generate_ass_captions(
+                audio_path,
+                str(candidate),
+                playres_width=int(options.get("width", 1920)),
+                playres_height=int(options.get("height", 1080)),
+            )
+            if subtitle_count:
+                subtitle_path = str(candidate)
         if audio_name and not options.get("voiceover"):
             build_beat_montage(
                 [str(job_dir / name) for name in inputs],
@@ -58,10 +69,10 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                 height=int(options.get("height", 1080)),
                 fps=fps,
                 cut_mode="motif",
+                subtitle_path=subtitle_path,
             )
             return output
 
-        subtitle_path = None
         if audio_path and options.get("voiceover"):
             subtitle_path = str(job_dir / "voiceover_captions.ass")
             subtitle_count = generate_ass_captions(
@@ -132,6 +143,17 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     # scenes. This keeps cuts aligned to the soundtrack and crops every source
     # to the requested output frame without letterboxing.
     if audio_name and not options.get("voiceover"):
+        subtitle_path = None
+        if audio_path and options.get("captions", True):
+            candidate = job_dir / "audio_captions.ass"
+            subtitle_count = generate_ass_captions(
+                audio_path,
+                str(candidate),
+                playres_width=int(options.get("width", 3840)),
+                playres_height=int(options.get("height", 2160)),
+            )
+            if subtitle_count:
+                subtitle_path = str(candidate)
         build_beat_montage(
             [str(job_dir / name) for name in inputs],
             audio_path,
@@ -141,6 +163,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             height=int(options.get("height", 2160)),
             fps=fps,
             cut_mode=str(options.get("cut_mode", "motif")),
+            subtitle_path=subtitle_path,
         )
         return output
 

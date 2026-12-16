@@ -233,6 +233,14 @@ def _escape_expr(expression: str) -> str:
     return expression.replace("\\", "\\\\").replace(",", "\\,")
 
 
+def _escape_filter_path(path: str) -> str:
+    """Escape a filesystem path for FFmpeg's ass filter."""
+    escaped = str(path).replace("\\", "\\\\")
+    for char in (":", ",", "'", "[", "]"):
+        escaped = escaped.replace(char, "\\" + char)
+    return escaped
+
+
 def _render_beat_segment(
     media_path: str,
     out_clip_path: str,
@@ -268,8 +276,8 @@ def _render_beat_segment(
             "soft": "unsharp=5:5:0.12:5:5:0",
         }.get(effect, "null")
         vf = (
-            f"scale={int(width * 0.95)}:{int(height * 0.95)}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},"
             f"{flash}{tint},{effect_filter},"
             f"zoompan=z='min(1+0.04*on/{max(1, frame_count - 1)},1.04)':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={fps}"
@@ -327,6 +335,7 @@ def build_beat_montage(
     height: int = 1920,
     fps: int = 30,
     cut_mode: str = "bass",
+    subtitle_path: str | None = None,
 ) -> dict:
     """Build a mixed-media montage synced to one uninterrupted music track."""
     if not media_files:
@@ -358,18 +367,21 @@ def build_beat_montage(
     intervals = [(boundaries[i], boundaries[i + 1]) for i in range(len(boundaries) - 1)]
     segment_paths: list[str] = []
     segment_durations: list[float] = []
-    dissolve_flags: list[bool] = []
     effect_cycle = ["none", "warm", "cool", "soft"]
     random.Random(len(media_files) * 7919 + len(intervals)).shuffle(effect_cycle)
-    transition_cycle = ["fadeblack", "fadewhite", "none", "fadeblack"]
+    # Actual picture-to-picture transitions; never dip to black between clips.
+    transition_cycle = [
+        "fade", "wipeleft", "wiperight", "slideleft", "slideright",
+        "circleopen", "circleclose", "smoothleft", "smoothright",
+        "radial", "vertopen", "horzclose",
+    ]
     effect_index = 0
     last_effect_start = -EFFECT_COOLDOWN_SECONDS
     for index, (start, end) in enumerate(intervals):
         base_duration = end - start
         media = media_files[index % len(media_files)]
         is_image = Path(media).suffix.lower() in IMAGE_EXTS
-        dissolve = cut_mode == "bass" and index > 0 and is_image and base_duration > 0.55
-        overlap = 0.22 if dissolve else 0.0
+        overlap = 0.28 if index < len(intervals) - 1 else 0.0
         render_duration = base_duration + overlap
         effect = effect_cycle[effect_index % len(effect_cycle)]
         effect_index += 1
@@ -380,34 +392,67 @@ def build_beat_montage(
             clip_offset=(index // len(media_files)) * 1.5,
             intro_tint=index == 1 and cut_mode == "bass",
             effect=effect,
-            transition=transition_cycle[index % len(transition_cycle)],
+            transition="none",
         )
         segment_paths.append(segment)
         segment_durations.append(render_duration)
-        dissolve_flags.append(dissolve)
 
-    # All segments are rendered with the same CFR H.264 video format. Use the
-    # concat demuxer rather than a filtergraph with one input per segment: the
-    # latter opens every decoder simultaneously and can exhaust decoder/thread
-    # resources on montages with many beat cuts.
-    concat_list = work / "segments.txt"
-    with concat_list.open("w", encoding="utf-8") as list_file:
-        for path in segment_paths:
-            escaped_path = str(Path(path).resolve()).replace("'", "'\\''")
-            list_file.write(f"file '{escaped_path}'\n")
-    _run([
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-        "-f", "concat", "-safe", "0", "-i", str(concat_list),
-        "-c", "copy", "-movflags", "+faststart",
-        str(work / "video_silent.mp4"),
-    ], timeout=1800)
-    silent_video = str(work / "video_silent.mp4")
-    _run([
+    silent_path = work / "video_silent.mp4"
+    if len(segment_paths) <= 32:
+        # Overlap each rendered shot with the next one using FFmpeg xfade.
+        # This is the important difference from the old concat-only path:
+        # transitions blend real frames instead of fading independent clips to
+        # black and then cutting.
+        inputs: list[str] = []
+        filters: list[str] = []
+        for index, path in enumerate(segment_paths):
+            inputs.extend(["-i", path])
+            filters.append(f"[{index}:v]settb=AVTB,setpts=PTS-STARTPTS[v{index}]")
+        current = "v0"
+        running_duration = segment_durations[0]
+        for index in range(1, len(segment_paths)):
+            transition = transition_cycle[(index - 1) % len(transition_cycle)]
+            duration = min(0.28, segment_durations[index] * 0.30, running_duration * 0.30)
+            offset = max(0.0, running_duration - duration)
+            output_label = f"xf{index}"
+            filters.append(
+                f"[{current}][v{index}]xfade=transition={transition}:duration={duration:.3f}:offset={offset:.3f}[{output_label}]"
+            )
+            current = output_label
+            running_duration = offset + segment_durations[index]
+        _run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            *inputs, "-filter_complex", ";".join(filters),
+            "-map", f"[{current}]", "-an", "-c:v", "libx264", "-preset", "fast",
+            "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            str(silent_path),
+        ], timeout=1800)
+    else:
+        # Keep the resource-safe concat fallback for unusually large jobs.
+        concat_list = work / "segments.txt"
+        with concat_list.open("w", encoding="utf-8") as list_file:
+            for path in segment_paths:
+                escaped_path = str(Path(path).resolve()).replace("'", "'\\''")
+                list_file.write(f"file '{escaped_path}'\n")
+        _run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "concat", "-safe", "0", "-i", str(concat_list),
+            "-c", "copy", "-movflags", "+faststart", str(silent_path),
+        ], timeout=1800)
+    silent_video = str(silent_path)
+    final_command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-i", silent_video, "-i", master_audio, "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "copy", "-c:a", "copy", "-shortest", "-movflags", "+faststart",
-        output_video,
-    ], timeout=900)
+    ]
+    if subtitle_path:
+        final_command.extend([
+            "-vf", f"ass=filename='{_escape_filter_path(subtitle_path)}'",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+        ])
+    else:
+        final_command.extend(["-c:v", "copy"])
+    final_command.extend(["-c:a", "copy", "-shortest", "-movflags", "+faststart", output_video])
+    _run(final_command, timeout=900)
     return {
         "output": output_video,
         "duration_sec": round(total_duration, 2),
