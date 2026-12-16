@@ -41,6 +41,9 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     inputs = options.get("media") or options.get("images") or [source.name]
     audio_name = files.get("audio")
     audio_path = str(job_dir / audio_name) if audio_name else None
+    # Music-only album renders must never invoke Whisper. Captions are reserved
+    # for an explicitly selected voiceover workflow.
+    captions_enabled = bool(options.get("captions", False)) and bool(options.get("voiceover"))
 
     # This is the canonical TG_TAG slideshow path. Keep the exact same
     # photo-video FFmpeg command, beat montage, and ASS audio-caption handling in
@@ -49,7 +52,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     if all_images:
         output = job_dir / "output.mp4"
         subtitle_path = None
-        if audio_path and options.get("captions", True):
+        if audio_path and captions_enabled:
             candidate = job_dir / "audio_captions.ass"
             subtitle_count = generate_ass_captions(
                 audio_path,
@@ -73,7 +76,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             )
             return output
 
-        if audio_path and options.get("voiceover"):
+        if audio_path and options.get("voiceover") and captions_enabled:
             subtitle_path = str(job_dir / "voiceover_captions.ass")
             subtitle_count = generate_ass_captions(
                 audio_path,
@@ -144,7 +147,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     # to the requested output frame without letterboxing.
     if audio_name and not options.get("voiceover"):
         subtitle_path = None
-        if audio_path and options.get("captions", True):
+        if audio_path and captions_enabled:
             candidate = job_dir / "audio_captions.ass"
             subtitle_count = generate_ass_captions(
                 audio_path,
