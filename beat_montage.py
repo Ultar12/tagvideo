@@ -295,7 +295,10 @@ def _render_beat_segment(
         source_duration = _get_duration(media_path)
         needed_source = duration * clip_speed
         max_offset = max(0.0, source_duration - needed_source)
-        start = clip_offset % max(0.1, max_offset) if max_offset else 0.0
+        # For sequential montage rendering this is a real source offset, not
+        # a cyclic excerpt selector. Clamp at the last usable source position
+        # so the final beat segment is not accidentally wrapped to frame zero.
+        start = min(max(0.0, clip_offset), max_offset) if max_offset else 0.0
         zoom_amount = "0.08" if effect in {"punch", "warm"} else "0.03"
         zoom = _escape_expr(f"1+{zoom_amount}*if(lt(t,0.22),pow(1-t/0.22,2),0)")
         shake_x = _escape_expr(
@@ -640,14 +643,16 @@ def build_mixed_media_montage(
     width: int = 1080,
     height: int = 1920,
     fps: int = 30,
+    cut_mode: str = "bass",
     subtitle_path: str | None = None,
 ) -> dict:
     """Render mixed photos and videos without shortening video source items.
 
-    Each video is rendered once, in chronological order, for its complete
-    usable duration (or until the soundtrack/output limit). Images occupy the
-    configured still duration. This avoids replacing a source video with
-    repeated short beat excerpts.
+    Each video is consumed once, in chronological order, for its complete
+    usable duration (or until the soundtrack/output limit). Music beat
+    boundaries split that sequential source timeline into cuts, rather than
+    selecting repeated short excerpts from the video. Images occupy the
+    configured still duration and can also be cut on soundtrack beats.
     """
     if not media_files:
         raise ValueError("At least one photo or video is required.")
@@ -658,6 +663,14 @@ def build_mixed_media_montage(
     master_audio = str(work / "master_audio.m4a")
     audio_duration = prepare_music_track(music_path, master_audio, music_speed, add_reverb)
     target_duration = min(audio_duration, max_output_seconds)
+    if cut_mode == "motif":
+        motif = find_repeating_music_cuts(master_audio)
+        beats = motif["cut_times"]
+    elif cut_mode == "bass":
+        motif = None
+        beats = detect_bass_beats(master_audio, min_gap_sec=1.2, sensitivity=0.90)
+    else:
+        raise ValueError("cut_mode must be 'bass' or 'motif'.")
 
     timeline: list[tuple[str, float]] = []
     remaining = target_duration
@@ -674,18 +687,47 @@ def build_mixed_media_montage(
     if not timeline:
         raise RuntimeError("Could not create a usable mixed-media timeline.")
 
+    # Turn the source-item timeline into sequential beat intervals. A video
+    # that spans several beats is rendered from increasing source offsets, so
+    # every original frame remains available exactly once.
+    item_starts: list[float] = []
+    cursor = 0.0
+    for _, item_duration in timeline:
+        item_starts.append(cursor)
+        cursor += item_duration
+    cut_points = sorted({
+        round(point, 6)
+        for point in [0.0, *beats, *(start + duration for start, (_, duration) in zip(item_starts, timeline)), cursor]
+        if 0.0 <= point <= cursor
+    })
+    intervals = [
+        (start, end) for start, end in zip(cut_points, cut_points[1:])
+        if end - start > 1.0 / fps
+    ]
+
     segment_paths: list[str] = []
     segment_durations: list[float] = []
-    for index, (media, item_duration) in enumerate(timeline):
+    for index, (start, end) in enumerate(intervals):
+        item_index = next(
+            (
+                candidate
+                for candidate, (item_start, (_, item_duration)) in enumerate(zip(item_starts, timeline))
+                if item_start <= start < item_start + item_duration
+            ),
+            len(timeline) - 1,
+        )
+        media, item_duration = timeline[item_index]
+        source_offset = max(0.0, start - item_starts[item_index])
         segment = str(work / f"segment_{index:04d}.mp4")
         is_image = Path(media).suffix.lower() in IMAGE_EXTS
         _render_beat_segment(
-            media, segment, item_duration, width, height, fps,
-            clip_speed=0.85 if is_image else 1.0,
-            clip_offset=0.0, intro_tint=False, effect="none", transition="none",
+            media, segment, end - start, width, height, fps,
+            clip_speed=1.0,
+            clip_offset=source_offset if not is_image else 0.0,
+            intro_tint=False, effect="none", transition="none",
         )
         segment_paths.append(segment)
-        segment_durations.append(item_duration)
+        segment_durations.append(end - start)
 
     silent_path = work / "video_silent.mp4"
     inputs: list[str] = []
@@ -738,5 +780,7 @@ def build_mixed_media_montage(
         "output": output_video,
         "duration_sec": round(min(running_duration, target_duration), 2),
         "media_items": len(timeline),
-        "transition_count": max(0, len(timeline) - 1),
+        "transition_count": max(0, len(intervals) - 1),
+        "source_cut_count": max(0, len(intervals) - len(timeline)),
+        "cut_mode": cut_mode,
     }

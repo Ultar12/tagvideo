@@ -133,6 +133,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             width=int(options.get("width", 3840)),
             height=int(options.get("height", 2160)),
             fps=fps,
+            cut_mode=str(options.get("cut_mode", "motif")),
             subtitle_path=subtitle_path,
         )
         return output
