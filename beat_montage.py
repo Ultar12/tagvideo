@@ -668,7 +668,10 @@ def build_mixed_media_montage(
         beats = motif["cut_times"]
     elif cut_mode == "bass":
         motif = None
-        beats = detect_bass_beats(master_audio, min_gap_sec=1.2, sensitivity=0.90)
+        # Use the normal beat detector spacing for mixed video albums. The
+        # deliberately sparse 1.2s spacing is appropriate for single-video
+        # reference edits, but makes a mixed montage look almost uncut.
+        beats = detect_bass_beats(master_audio)
     else:
         raise ValueError("cut_mode must be 'bass' or 'motif'.")
 
@@ -707,6 +710,7 @@ def build_mixed_media_montage(
 
     segment_paths: list[str] = []
     segment_durations: list[float] = []
+    segment_item_indices: list[int] = []
     for index, (start, end) in enumerate(intervals):
         item_index = next(
             (
@@ -728,6 +732,7 @@ def build_mixed_media_montage(
         )
         segment_paths.append(segment)
         segment_durations.append(end - start)
+        segment_item_indices.append(item_index)
 
     silent_path = work / "video_silent.mp4"
     inputs: list[str] = []
@@ -737,23 +742,47 @@ def build_mixed_media_montage(
         filters.append(
             f"[{index}:v]settb=AVTB,setpts=PTS-STARTPTS,fps={fps},format=yuv420p[v{index}]"
         )
-    current = "v0"
-    running_duration = segment_durations[0]
+    # First join beat slices belonging to the same source item with hard cuts.
+    # This preserves every source interval. Transitions are applied only when
+    # changing from one album item to the next, where a short overlap is safe.
+    item_labels: list[str] = []
+    item_durations: list[float] = []
+    for item_index in range(len(timeline)):
+        members = [
+            segment_index
+            for segment_index, owner in enumerate(segment_item_indices)
+            if owner == item_index
+        ]
+        if not members:
+            continue
+        if len(members) == 1:
+            item_labels.append(f"v{members[0]}")
+        else:
+            joined_label = f"item{item_index}"
+            filters.append(
+                "".join(f"[v{member}]" for member in members)
+                + f"concat=n={len(members)}:v=1:a=0[{joined_label}]"
+            )
+            item_labels.append(joined_label)
+        item_durations.append(sum(segment_durations[member] for member in members))
+
+    current = item_labels[0]
+    running_duration = item_durations[0]
     transition_cycle = [
         "fade", "wipeleft", "wiperight", "slideleft", "slideright",
         "circleopen", "circleclose", "smoothleft", "smoothright",
         "radial", "vertopen", "horzclose",
     ]
-    for index in range(1, len(segment_paths)):
+    for index in range(1, len(item_labels)):
         transition = transition_cycle[(index - 1) % len(transition_cycle)]
-        overlap = min(0.28, segment_durations[index] * 0.30, running_duration * 0.30)
+        overlap = min(0.28, item_durations[index] * 0.30, running_duration * 0.30)
         output_label = f"xf{index}"
         filters.append(
-            f"[{current}][v{index}]xfade=transition={transition}:duration={overlap:.3f}:"
+            f"[{current}][{item_labels[index]}]xfade=transition={transition}:duration={overlap:.3f}:"
             f"offset={max(0.0, running_duration - overlap):.3f}[{output_label}]"
         )
         current = output_label
-        running_duration = running_duration - overlap + segment_durations[index]
+        running_duration = running_duration - overlap + item_durations[index]
 
     _run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
@@ -780,7 +809,7 @@ def build_mixed_media_montage(
         "output": output_video,
         "duration_sec": round(min(running_duration, target_duration), 2),
         "media_items": len(timeline),
-        "transition_count": max(0, len(intervals) - 1),
+        "transition_count": max(0, len(item_labels) - 1),
         "source_cut_count": max(0, len(intervals) - len(timeline)),
         "cut_mode": cut_mode,
     }
