@@ -16,8 +16,13 @@ MIN_WORDS_PER_CUE = 3
 MAX_WORDS_PER_CUE = 8
 MAX_CUE_SECONDS = 3.6
 PAUSE_BREAK_SECONDS = 0.65
-CAPTION_START_DELAY = 0.06
-CAPTION_END_PADDING = 0.10
+# Use Whisper's onset directly. A positive delay makes short words appear after
+# the speaker has already started talking, which is especially noticeable when
+# narration is mixed with music.
+CAPTION_START_DELAY = 0.0
+# Keep the cue visible through the end of the spoken word without making it
+# linger long enough to collide with the next cue.
+CAPTION_END_PADDING = 0.18
 # Keep all local subtitle/transcription paths on the lightweight Whisper model.
 DEFAULT_MODEL_SIZE = "tiny"
 # Caption analysis should never hold a video request indefinitely on a long
@@ -215,6 +220,13 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
         start = max(0.0, float(cue.start))
         end = max(start + 0.08, float(cue.end))
         caption_text = _wrap_caption_text(cue.text, max_line_chars=max_line_chars)
+        if "\n" not in caption_text:
+            # ASS alignment 2 anchors the bottom of the text block. Without a
+            # reserved first line, one-line captions sit lower than captions
+            # that wrap to two lines, which looks like the subtitle is jumping.
+            # Add an empty first line so every cue uses the same two-line box
+            # while keeping the spoken text on the same baseline.
+            caption_text = "\n" + caption_text
         lines.append(
             f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{_ass_text(caption_text)}"
         )
