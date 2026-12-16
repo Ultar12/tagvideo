@@ -260,7 +260,6 @@ def _render_beat_segment(
     ext = Path(media_path).suffix.lower()
     effect = effect or "none"
     tint = ",colorbalance=rs=0.14:gs=0.12:bs=-0.16" if intro_tint or effect == "warm" else ""
-    flash = "eq=brightness=0:eval=frame"
     if transition not in {"none", "fadeblack", "fadewhite"}:
         raise ValueError(f"Unsupported segment transition: {transition}")
     transition_color = {"fadeblack": "black", "fadewhite": "white"}.get(transition)
@@ -278,7 +277,7 @@ def _render_beat_segment(
         vf = (
             f"scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},"
-            f"{flash}{tint},{effect_filter},"
+            f"{tint}{effect_filter},"
             f"zoompan=z='min(1+0.04*on/{max(1, frame_count - 1)},1.04)':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={fps}"
             f"{dip},setsar=1,fps={fps},settb=AVTB,format=yuv420p"
@@ -314,7 +313,7 @@ def _render_beat_segment(
             f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
             f"scale=w='trunc({width}*({zoom})/2)*2':h='trunc({height}*({zoom})/2)*2':eval=frame,"
             f"crop=w={width}:h={height}:x='{shake_x}':y='{shake_y}',"
-            f"{flash}{tint}{dip},setsar=1,fps={fps},settb=AVTB,format=yuv420p"
+            f"{tint}{dip},setsar=1,fps={fps},settb=AVTB,format=yuv420p"
         )
         input_args = ["-stream_loop", "-1"] if source_duration < needed_source else ["-ss", f"{start:.4f}"]
         command = [
@@ -338,9 +337,12 @@ def _render_original_video_segment(
 ) -> None:
     """Render a sequential source-video range, optionally smearing its first frames."""
     start = start_frame / fps
+    zoom = _escape_expr("1+0.10*if(lt(t,0.16),1-t/0.16,0)")
     base = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
         f"crop={width}:{height},"
+        f"scale=w='trunc({width}*({zoom})/2)*2':h='trunc({height}*({zoom})/2)*2':eval=frame,"
+        f"crop={width}:{height}:x='(iw-ow)/2':y='(ih-oh)/2',"
         f"fps={fps},setsar=1,settb=AVTB,format=yuv420p"
     )
     command = [
@@ -562,7 +564,7 @@ def _build_highlight_montage(
         _render_beat_segment(
             media, segment, segment_duration, width, height, fps,
             clip_speed=1.0, clip_offset=offset if not is_image else 0.0,
-            intro_tint=False, effect="none", transition="none",
+            intro_tint=False, effect="punch", transition="none",
         )
         segment_paths.append(segment)
         segment_durations.append(segment_duration)
