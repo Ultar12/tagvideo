@@ -1,0 +1,419 @@
+"""Beat-synced montage rendering for mixed Telegram photos and video clips."""
+
+from __future__ import annotations
+
+import math
+import logging
+import random
+import shlex
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+MAX_BEATS = 80
+EFFECT_COOLDOWN_SECONDS = 3.0
+logger = logging.getLogger(__name__)
+
+
+def _run(command: list[str], *, timeout: int = 900) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout or "").strip()
+        logger.error(
+            "Beat montage media command failed (return code %s).\nCommand:\n%s\nFull stderr:\n%s",
+            result.returncode,
+            shlex.join(command),
+            detail or "<no stderr output>",
+        )
+        raise RuntimeError((detail[-1600:] if detail else "FFmpeg failed.").strip())
+    return result
+
+
+def _build_atempo(speed: float) -> str:
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError("Music speed must be greater than zero.")
+    parts: list[str] = []
+    remaining = speed
+    while remaining < 0.5:
+        parts.append("atempo=0.5")
+        remaining /= 0.5
+    while remaining > 2.0:
+        parts.append("atempo=2.0")
+        remaining /= 2.0
+    parts.append(f"atempo={remaining:.6f}")
+    return ",".join(parts)
+
+
+def _get_duration(path: str) -> float:
+    result = _run([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", path,
+    ], timeout=60)
+    try:
+        duration = float(result.stdout.strip())
+    except ValueError as exc:
+        raise RuntimeError("Could not read media duration.") from exc
+    if not math.isfinite(duration) or duration <= 0:
+        raise RuntimeError("Media has no usable duration.")
+    return duration
+
+
+def prepare_music_track(
+    music_path: str,
+    out_audio_path: str,
+    speed: float = 0.88,
+    add_reverb: bool = True,
+) -> float:
+    """Render one continuous soundtrack and return its duration."""
+    filters = ["asetpts=PTS-STARTPTS", _build_atempo(speed)]
+    if add_reverb:
+        filters.append("aecho=0.8:0.88:55:0.22")
+    filters.extend(["aresample=48000", "loudnorm=I=-14:TP=-1.0:LRA=11"])
+    _run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-i", music_path, "-vn", "-af", ",".join(filters),
+        "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-ac", "2",
+        out_audio_path,
+    ], timeout=900)
+    return _get_duration(out_audio_path)
+
+
+def detect_bass_beats(
+    audio_path: str,
+    min_gap_sec: float = 0.36,
+    sensitivity: float = 0.86,
+) -> list[float]:
+    """Detect strong kick-like hits instead of every low-frequency fluctuation."""
+    if not 0.0 < sensitivity < 1.0:
+        raise ValueError("Beat sensitivity must be between 0 and 1.")
+    sample_rate = 8000
+    raw = subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", audio_path,
+        "-vn", "-af", "highpass=f=30,lowpass=f=130",
+        "-ac", "1", "-ar", str(sample_rate), "-f", "f32le", "-",
+    ], capture_output=True, timeout=900, check=False)
+    if raw.returncode:
+        detail = (raw.stderr or "").strip()
+        logger.error("Bass analysis FFmpeg command failed:\n%s", detail or "<no stderr output>")
+        raise RuntimeError(
+            f"Could not analyze the bass track: {detail[-800:]}" if detail else "Could not analyze the bass track."
+        )
+    samples = np.frombuffer(raw.stdout, dtype=np.float32)
+    if samples.size == 0:
+        return []
+    hop = 80  # 10 ms at 8 kHz
+    usable = (samples.size // hop) * hop
+    if usable == 0:
+        return []
+    frames = samples[:usable].reshape(-1, hop)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    # Smooth the very short kick transient, then measure its positive onset.
+    rms = np.convolve(rms, np.ones(5, dtype=np.float32) / 5.0, mode="same")
+    flux = np.maximum(0.0, np.diff(rms, prepend=rms[0]))
+    peak = float(np.max(flux))
+    if peak <= 0:
+        return []
+    threshold = float(np.quantile(flux, sensitivity))
+    min_gap_frames = max(1, int(min_gap_sec * sample_rate / hop))
+    candidates = [
+        index for index in range(1, len(flux) - 1)
+        if flux[index] >= threshold
+        and flux[index] >= flux[index - 1]
+        and flux[index] > flux[index + 1]
+    ]
+    # Within a kick-sized neighborhood retain the strongest hit. This avoids
+    # rapid-fire cuts on bass texture while still allowing genuine half-beat
+    # kick patterns through.
+    selected: list[int] = []
+    for index in candidates:
+        if selected and index - selected[-1] < min_gap_frames:
+            if flux[index] > flux[selected[-1]]:
+                selected[-1] = index
+        else:
+            selected.append(index)
+    return [
+        round(index * hop / sample_rate, 3)
+        for index in selected[:MAX_BEATS]
+        if index * hop / sample_rate >= 0.6
+    ]
+
+
+def find_repeating_music_cuts(
+    music_path: str,
+    min_loop_sec: float = 2.5,
+    max_loop_sec: float = 8.5,
+    similarity_threshold: float = 0.62,
+) -> dict:
+    """Find recurring melodic/harmonic phrase starts, ignoring bass-hit loudness."""
+    sample_rate = 16000
+    result = subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", music_path,
+        "-vn", "-af", "highpass=f=140,lowpass=f=3000", "-ac", "1", "-ar", str(sample_rate),
+        "-f", "f32le", "-",
+    ], capture_output=True, timeout=900, check=False)
+    if result.returncode:
+        detail = (result.stderr or b"").decode(errors="replace")
+        raise RuntimeError(f"Could not analyze music motifs: {detail[-800:]}")
+    samples = np.frombuffer(result.stdout, dtype=np.float32)
+    total_seconds = samples.size / sample_rate
+    if total_seconds < min_loop_sec * 2:
+        return {"loop_sec": None, "pattern_confidence": 0.0, "cut_times": []}
+
+    hop, window_size = 800, 2048
+    frame_count = max(0, (samples.size - window_size) // hop)
+    if frame_count < int(min_loop_sec * sample_rate / hop) * 2:
+        return {"loop_sec": None, "pattern_confidence": 0.0, "cut_times": []}
+    window = np.hanning(window_size).astype(np.float32)
+    frequencies = np.fft.rfftfreq(window_size, d=1.0 / sample_rate)
+    edges = np.geomspace(140.0, 3000.0, 25)
+    masks = [(frequencies >= edges[index]) & (frequencies < edges[index + 1]) for index in range(24)]
+    features = np.zeros((frame_count, 24), dtype=np.float32)
+    energies = np.zeros(frame_count, dtype=np.float32)
+    for index in range(frame_count):
+        chunk = samples[index * hop:index * hop + window_size] * window
+        spectrum = np.abs(np.fft.rfft(chunk))
+        vector = np.array([np.mean(spectrum[mask]) if np.any(mask) else 0.0 for mask in masks], dtype=np.float32)
+        vector = np.log1p(vector * 100.0)
+        norm = float(np.linalg.norm(vector))
+        energies[index] = norm
+        if norm > 1e-6:
+            features[index] = vector / norm
+
+    fps = sample_rate / hop
+    min_lag = max(1, int(min_loop_sec * fps))
+    max_lag = min(int(max_loop_sec * fps), frame_count // 2)
+    if min_lag > max_lag:
+        return {"loop_sec": None, "pattern_confidence": 0.0, "cut_times": []}
+    lag_scores = {
+        lag: float(np.mean(np.sum(features[:-lag] * features[lag:], axis=1)))
+        for lag in range(min_lag, max_lag + 1)
+    }
+    best_lag = max(lag_scores, key=lag_scores.get)
+    confidence = lag_scores[best_lag]
+    loop_seconds = round(best_lag / fps, 3)
+    if confidence < 0.35:
+        return {"loop_sec": loop_seconds, "pattern_confidence": round(confidence, 3), "cut_times": []}
+
+    best_offset, best_score, template = 0, -1.0, None
+    for offset in range(0, best_lag, 2):
+        blocks = [features[start:start + best_lag] for start in range(offset, frame_count - best_lag, best_lag)]
+        if len(blocks) < 2:
+            continue
+        similarities = [float(np.mean(np.sum(blocks[i] * blocks[i + 1], axis=1))) for i in range(len(blocks) - 1)]
+        score = float(np.percentile(similarities, 75))
+        if score > best_score:
+            best_score = score
+            best_offset = offset
+            template = blocks[int(np.argmax(similarities))]
+    if template is None or best_score < similarity_threshold:
+        return {"loop_sec": loop_seconds, "pattern_confidence": round(best_score, 3), "cut_times": []}
+
+    cut_times = []
+    active_energy = float(np.percentile(energies, 15))
+    for start in range(best_offset + best_lag, frame_count - best_lag, best_lag):
+        block = features[start:start + best_lag]
+        similarity = float(np.mean(np.sum(block * template, axis=1)))
+        if similarity < similarity_threshold or float(np.mean(energies[start:start + best_lag])) <= active_energy:
+            break
+        cut_times.append(round(start / fps, 3))
+        if len(cut_times) >= MAX_BEATS:
+            break
+    return {"loop_sec": loop_seconds, "pattern_confidence": round(best_score, 3), "cut_times": cut_times}
+
+
+def _escape_expr(expression: str) -> str:
+    return expression.replace("\\", "\\\\").replace(",", "\\,")
+
+
+def _render_beat_segment(
+    media_path: str,
+    out_clip_path: str,
+    duration: float,
+    width: int,
+    height: int,
+    fps: int,
+    clip_speed: float = 0.85,
+    clip_offset: float = 0.0,
+    intro_tint: bool = False,
+    effect: str | None = None,
+    transition: str = "none",
+) -> None:
+    """Render one muted CFR segment with an optional beat-entry effect."""
+    if duration <= 0:
+        raise ValueError("Segment duration must be positive.")
+    ext = Path(media_path).suffix.lower()
+    effect = effect or "none"
+    tint = ",colorbalance=rs=0.14:gs=0.12:bs=-0.16" if intro_tint or effect == "warm" else ""
+    flash = "eq=brightness=0:eval=frame"
+    if transition not in {"none", "fadeblack", "fadewhite"}:
+        raise ValueError(f"Unsupported segment transition: {transition}")
+    transition_color = {"fadeblack": "black", "fadewhite": "white"}.get(transition)
+    dip = (
+        f",fade=t=in:st=0:d=0.125:color={transition_color},"
+        f"fade=t=out:st={max(0.0, duration - 0.125):.3f}:d=0.125:color={transition_color}"
+        if transition_color else ""
+    )
+    if ext in IMAGE_EXTS:
+        frame_count = max(1, round(duration * fps))
+        effect_filter = {
+            "cool": "hue=s=0.88",
+            "soft": "unsharp=5:5:0.12:5:5:0",
+        }.get(effect, "null")
+        vf = (
+            f"scale={int(width * 0.95)}:{int(height * 0.95)}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"{flash}{tint},{effect_filter},"
+            f"zoompan=z='min(1+0.04*on/{max(1, frame_count - 1)},1.04)':"
+            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={fps}"
+            f"{dip},setsar=1,fps={fps},settb=AVTB,format=yuv420p"
+        )
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-loop", "1", "-framerate", str(fps),
+            "-i", media_path, "-vf", vf, "-an", "-c:v", "libx264",
+            "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-frames:v", str(frame_count), out_clip_path,
+        ]
+    else:
+        frame_count = max(1, round(duration * fps))
+        source_duration = _get_duration(media_path)
+        needed_source = duration * clip_speed
+        max_offset = max(0.0, source_duration - needed_source)
+        start = clip_offset % max(0.1, max_offset) if max_offset else 0.0
+        zoom_amount = "0.08" if effect in {"punch", "warm"} else "0.03"
+        zoom = _escape_expr(f"1+{zoom_amount}*if(lt(t,0.22),pow(1-t/0.22,2),0)")
+        shake_x = _escape_expr(
+            f"max(0,min(in_w-{width},(in_w-{width})/2+6*sin(t*45)*"
+            "if(lt(t,0.15),1-t/0.15,0)))"
+        )
+        shake_y = _escape_expr(
+            f"max(0,min(in_h-{height},(in_h-{height})/2+6*cos(t*45)*"
+            "if(lt(t,0.15),1-t/0.15,0)))"
+        )
+        vf = (
+            f"setpts=(PTS-STARTPTS)/{clip_speed:.6f},"
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
+            f"scale=w='trunc({width}*({zoom})/2)*2':h='trunc({height}*({zoom})/2)*2':eval=frame,"
+            f"crop=w={width}:h={height}:x='{shake_x}':y='{shake_y}',"
+            f"{flash}{tint}{dip},setsar=1,fps={fps},settb=AVTB,format=yuv420p"
+        )
+        input_args = ["-stream_loop", "-1"] if source_duration < needed_source else ["-ss", f"{start:.4f}"]
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            *input_args, "-t", f"{needed_source:.4f}", "-i", media_path,
+            "-vf", vf, "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+            "-pix_fmt", "yuv420p", "-frames:v", str(frame_count), out_clip_path,
+        ]
+    _run(command, timeout=900)
+
+
+def build_beat_montage(
+    media_files: list[str],
+    music_path: str,
+    output_video: str,
+    work_dir: str = "temp_montage",
+    music_speed: float = 0.88,
+    add_reverb: bool = True,
+    clip_speed: float = 0.85,
+    width: int = 1080,
+    height: int = 1920,
+    fps: int = 30,
+    cut_mode: str = "bass",
+) -> dict:
+    """Build a mixed-media montage synced to one uninterrupted music track."""
+    if not media_files:
+        raise ValueError("At least one photo or video is required.")
+    if len(media_files) > MAX_BEATS + 1:
+        media_files = media_files[: MAX_BEATS + 1]
+    work = Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    master_audio = str(work / "master_audio.m4a")
+    total_duration = prepare_music_track(music_path, master_audio, music_speed, add_reverb)
+    if cut_mode == "motif":
+        motif = find_repeating_music_cuts(master_audio)
+        beats = motif["cut_times"]
+    elif cut_mode == "bass":
+        motif = None
+        beats = detect_bass_beats(master_audio)
+    else:
+        raise ValueError("cut_mode must be 'bass' or 'motif'.")
+    # FFmpeg emits CFR video, so put every cut on an exact frame boundary.
+    # Without this, each segment can round independently and the cumulative
+    # error becomes visible later in a long montage.
+    frame_duration = 1.0 / fps
+    boundaries = [
+        round(timestamp / frame_duration) * frame_duration
+        for timestamp in [0.0] + [beat for beat in beats if beat < total_duration - 0.5] + [total_duration]
+    ]
+    boundaries[-1] = round(total_duration / frame_duration) * frame_duration
+    boundaries = sorted(set(boundaries))
+    intervals = [(boundaries[i], boundaries[i + 1]) for i in range(len(boundaries) - 1)]
+    segment_paths: list[str] = []
+    segment_durations: list[float] = []
+    dissolve_flags: list[bool] = []
+    effect_cycle = ["none", "warm", "cool", "soft"]
+    random.Random(len(media_files) * 7919 + len(intervals)).shuffle(effect_cycle)
+    transition_cycle = ["fadeblack", "fadewhite", "none", "fadeblack"]
+    effect_index = 0
+    last_effect_start = -EFFECT_COOLDOWN_SECONDS
+    for index, (start, end) in enumerate(intervals):
+        base_duration = end - start
+        media = media_files[index % len(media_files)]
+        is_image = Path(media).suffix.lower() in IMAGE_EXTS
+        dissolve = cut_mode == "bass" and index > 0 and is_image and base_duration > 0.55
+        overlap = 0.22 if dissolve else 0.0
+        render_duration = base_duration + overlap
+        effect = effect_cycle[effect_index % len(effect_cycle)]
+        effect_index += 1
+        last_effect_start = start
+        segment = str(work / f"segment_{index:04d}.mp4")
+        _render_beat_segment(
+            media, segment, render_duration, width, height, fps, clip_speed,
+            clip_offset=(index // len(media_files)) * 1.5,
+            intro_tint=index == 1 and cut_mode == "bass",
+            effect=effect,
+            transition=transition_cycle[index % len(transition_cycle)],
+        )
+        segment_paths.append(segment)
+        segment_durations.append(render_duration)
+        dissolve_flags.append(dissolve)
+
+    # All segments are rendered with the same CFR H.264 video format. Use the
+    # concat demuxer rather than a filtergraph with one input per segment: the
+    # latter opens every decoder simultaneously and can exhaust decoder/thread
+    # resources on montages with many beat cuts.
+    concat_list = work / "segments.txt"
+    with concat_list.open("w", encoding="utf-8") as list_file:
+        for path in segment_paths:
+            escaped_path = str(Path(path).resolve()).replace("'", "'\\''")
+            list_file.write(f"file '{escaped_path}'\n")
+    _run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-f", "concat", "-safe", "0", "-i", str(concat_list),
+        "-c", "copy", "-movflags", "+faststart",
+        str(work / "video_silent.mp4"),
+    ], timeout=1800)
+    silent_video = str(work / "video_silent.mp4")
+    _run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-i", silent_video, "-i", master_audio, "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "copy", "-c:a", "copy", "-shortest", "-movflags", "+faststart",
+        output_video,
+    ], timeout=900)
+    return {
+        "output": output_video,
+        "duration_sec": round(total_duration, 2),
+        "beat_cuts": len(intervals) - 1,
+        "beats": beats,
+        "cut_mode": cut_mode,
+        "detected_loop_sec": motif["loop_sec"] if motif else None,
+        "pattern_confidence": motif["pattern_confidence"] if motif else None,
+    }

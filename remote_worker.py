@@ -16,6 +16,12 @@ from renderer import render_scene_clip, stitch_clips_chunked, finalize_youtube_v
 from video_stitcher import stitch_clips_join
 from subtitle_generator import burn_dialogue_subtitles
 from rhythm_sync import stitch_rhythm_movie
+from beat_montage import build_beat_montage
+from auto_caption import generate_ass_captions
+from photo_video import (
+    SECONDS_PER_PHOTO,
+    build_photo_video_ffmpeg_command,
+)
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
@@ -33,6 +39,55 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     fps = 30
     clips = []
     inputs = options.get("media") or options.get("images") or [source.name]
+    audio_name = files.get("audio")
+    audio_path = str(job_dir / audio_name) if audio_name else None
+
+    # This is the canonical TG_TAG slideshow path. Keep the exact same
+    # photo-video FFmpeg command, beat montage, and ASS voiceover handling in
+    # tagvideo so Heroku and tagvideo cannot drift apart.
+    all_images = all(Path(str(name)).suffix.lower() in IMAGE_EXTS - {".bmp"} for name in inputs)
+    if all_images:
+        output = job_dir / "output.mp4"
+        if audio_name and not options.get("voiceover"):
+            build_beat_montage(
+                [str(job_dir / name) for name in inputs],
+                audio_path,
+                str(output),
+                work_dir=str(job_dir / "beat_work"),
+                width=int(options.get("width", 1920)),
+                height=int(options.get("height", 1080)),
+                fps=fps,
+                cut_mode="motif",
+            )
+            return output
+
+        subtitle_path = None
+        if audio_path and options.get("voiceover"):
+            subtitle_path = str(job_dir / "voiceover_captions.ass")
+            subtitle_count = generate_ass_captions(
+                audio_path,
+                subtitle_path,
+                playres_width=int(options.get("width", 1920)),
+                playres_height=int(options.get("height", 1080)),
+            )
+            if not subtitle_count:
+                raise RuntimeError("No clear speech was detected in the voiceover.")
+
+        duration = max(SECONDS_PER_PHOTO, float(options.get("duration_per_image", SECONDS_PER_PHOTO)))
+        duration = min(duration, max(1.0, float(options.get("max_output_seconds", 60.0))) / max(1, len(inputs)))
+        command = build_photo_video_ffmpeg_command(
+            [str(job_dir / name) for name in inputs],
+            str(output),
+            audio_path,
+            loop_audio=not bool(options.get("voiceover")),
+            seconds_per_photo=duration,
+            subtitle_path=subtitle_path,
+            width=int(options.get("width", 1920)),
+            height=int(options.get("height", 1080)),
+        )
+        run_ffmpeg(command)
+        return output
+
     motion = str(options.get("script", "")).lower()
     if "zoom out" in motion or "zoom-out" in motion:
         action = "reveal_zoom_out"
@@ -72,6 +127,22 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             "-c:a", "pcm_s16le", str(extracted_audio),
         ])
         audio_path = str(extracted_audio)
+
+    # Music-only montages use beat/motif analysis rather than fixed-duration
+    # scenes. This keeps cuts aligned to the soundtrack and crops every source
+    # to the requested output frame without letterboxing.
+    if audio_name and not options.get("voiceover"):
+        build_beat_montage(
+            [str(job_dir / name) for name in inputs],
+            audio_path,
+            str(output),
+            work_dir=str(job_dir / "beat_work"),
+            width=int(options.get("width", 3840)),
+            height=int(options.get("height", 2160)),
+            fps=fps,
+            cut_mode=str(options.get("cut_mode", "motif")),
+        )
+        return output
 
     combined = job_dir / "with_audio.mp4"
     finalize_youtube_video(
@@ -124,10 +195,48 @@ def edit_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
 
 
 def subtitle_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
-    """Transcribe and burn dialogue subtitles on the tagvideo machine."""
+    """Use the same Whisper, ASS, and FFmpeg subtitle path as TG_TAG/Heroku."""
     source = job_dir / files["input"]
     output = job_dir / "captioned.mp4"
-    burn_dialogue_subtitles(str(source), str(output), mute_audio=False)
+    ass_path = job_dir / "captions.ass"
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", str(source),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        raise RuntimeError(probe.stderr[-500:] or "Could not inspect the video.")
+    try:
+        width, height = (int(value) for value in probe.stdout.strip().split("x", 1))
+    except (TypeError, ValueError):
+        width, height = 1920, 1080
+
+    subtitle_count = generate_ass_captions(
+        str(source),
+        str(ass_path),
+        playres_width=max(2, width),
+        playres_height=max(2, height),
+        font_size=max(20, min(42, round(width * 0.018))),
+        margin_v=max(24, min(72, round(height * 0.045))),
+        outline=2,
+    )
+    if not subtitle_count:
+        raise RuntimeError("No clear speech was detected in the video.")
+
+    escaped_ass = str(ass_path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    run_ffmpeg([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-i", str(source),
+        "-vf", f"ass=filename='{escaped_ass}'",
+        "-map", "0:v:0", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-movflags", "+faststart", str(output),
+    ])
     return output
 
 
