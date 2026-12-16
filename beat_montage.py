@@ -432,16 +432,22 @@ def build_single_video_beat_edit(
     boundaries = [0, *beat_frames, total_frames]
     segments: list[Path] = []
     labels: list[str] = []
+    segment_durations: list[float] = []
+    transition_frames = max(1, round(0.18 * fps))
     for index, (start_frame, end_frame) in enumerate(zip(boundaries, boundaries[1:])):
         frame_count = end_frame - start_frame
         if frame_count <= 0:
             continue
         segment_path = work / f"source_segment_{index:04d}.mp4"
+        # Give every non-final segment a short tail from the next source range;
+        # xfade consumes that tail, keeping the final duration aligned with the
+        # original source instead of shortening it at every transition.
+        rendered_frames = frame_count + (transition_frames if index < len(boundaries) - 2 else 0)
         _render_original_video_segment(
             video_path,
             str(segment_path),
             start_frame,
-            frame_count,
+            rendered_frames,
             width,
             height,
             fps,
@@ -449,6 +455,7 @@ def build_single_video_beat_edit(
         )
         segments.append(segment_path)
         labels.append(f"v{len(labels)}")
+        segment_durations.append(rendered_frames / fps)
     if not segments:
         raise RuntimeError("Could not render any source-video segments.")
 
@@ -457,13 +464,28 @@ def build_single_video_beat_edit(
         f"[{index}:v]setpts=PTS-STARTPTS,fps={fps},setsar=1,format=yuv420p[{label}]"
         for index, label in enumerate(labels)
     ]
-    joined_inputs = "".join(f"[{label}]" for label in labels)
-    concat_filters.append(f"{joined_inputs}concat=n={len(labels)}:v=1:a=0[vout]")
+    transition_cycle = [
+        "fade", "wipeleft", "wiperight", "slideleft", "slideright",
+        "circleopen", "circleclose", "smoothleft", "smoothright",
+        "radial", "vertopen", "horzclose",
+    ]
+    current = labels[0]
+    running_duration = segment_durations[0]
+    for index in range(1, len(labels)):
+        duration = min(0.18, segment_durations[index] * 0.25, running_duration * 0.25)
+        next_label = f"xf{index}"
+        transition = transition_cycle[(index - 1) % len(transition_cycle)]
+        concat_filters.append(
+            f"[{current}][{labels[index]}]xfade=transition={transition}:duration={duration:.3f}:"
+            f"offset={max(0.0, running_duration - duration):.3f}[{next_label}]"
+        )
+        current = next_label
+        running_duration = running_duration - duration + segment_durations[index]
     ffmpeg_inputs = [part for segment in segments for part in ("-i", str(segment))]
     _run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         *ffmpeg_inputs, "-filter_complex", ";".join(concat_filters),
-        "-map", "[vout]", "-an", "-c:v", "libx264", "-preset", "fast",
+        "-map", f"[{current}]", "-an", "-c:v", "libx264", "-preset", "fast",
         "-crf", "18", "-pix_fmt", "yuv420p", str(silent_video),
     ], timeout=1800)
 
@@ -482,7 +504,7 @@ def build_single_video_beat_edit(
         "beat_cuts": len(beat_frames),
         "beats": beats,
         "cut_mode": "bass",
-        "transition": "mostly hard cuts with one brief motion-blur smear",
+        "transition": "varied beat transitions with one brief motion-blur smear",
     }
 
 
