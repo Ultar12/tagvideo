@@ -48,15 +48,19 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     # Music-only album renders must never invoke Whisper. Captions are reserved
     # for an explicitly selected voiceover workflow.
     captions_enabled = bool(options.get("captions", False)) and bool(options.get("voiceover"))
+    supplied_subtitles = files.get("subtitles") or files.get("captions")
+    subtitle_path = (
+        str(job_dir / supplied_subtitles)
+        if supplied_subtitles and (job_dir / supplied_subtitles).is_file()
+        else None
+    )
 
-    # This is the canonical TG_TAG slideshow path. Keep the exact same
-    # photo-video FFmpeg command, beat montage, and ASS audio-caption handling in
-    # tagvideo so Heroku and tagvideo cannot drift apart.
+    # This is the canonical TG_TAG slideshow path. Heroku owns voiceover
+    # transcription; tagvideo owns rendering and burns the supplied ASS file.
     all_images = all(Path(str(name)).suffix.lower() in IMAGE_EXTS - {".bmp"} for name in inputs)
     if all_images:
         output = job_dir / "output.mp4"
-        subtitle_path = None
-        if audio_path and captions_enabled:
+        if audio_path and captions_enabled and subtitle_path is None:
             candidate = job_dir / "audio_captions.ass"
             subtitle_count = generate_ass_captions(
                 audio_path,
@@ -64,8 +68,9 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                 playres_width=int(options.get("width", 1920)),
                 playres_height=int(options.get("height", 1080)),
             )
-            if subtitle_count:
-                subtitle_path = str(candidate)
+            if not subtitle_count:
+                raise RuntimeError("No clear speech was detected in the voiceover.")
+            subtitle_path = str(candidate)
         if audio_name and not options.get("voiceover"):
             build_beat_montage(
                 [str(job_dir / name) for name in inputs],
@@ -81,17 +86,6 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                 clean_cuts=bool(options.get("clean_cuts", False)),
             )
             return output
-
-        if audio_path and options.get("voiceover") and captions_enabled:
-            subtitle_path = str(job_dir / "voiceover_captions.ass")
-            subtitle_count = generate_ass_captions(
-                audio_path,
-                subtitle_path,
-                playres_width=int(options.get("width", 1920)),
-                playres_height=int(options.get("height", 1080)),
-            )
-            if not subtitle_count:
-                raise RuntimeError("No clear speech was detected in the voiceover.")
 
         duration = max(SECONDS_PER_PHOTO, float(options.get("duration_per_image", SECONDS_PER_PHOTO)))
         duration = min(duration, max(1.0, float(options.get("max_output_seconds", 60.0))) / max(1, len(inputs)))
@@ -219,7 +213,9 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     # to the requested output frame without letterboxing.
     if audio_name and not options.get("voiceover"):
         subtitle_path = None
-        if audio_path and captions_enabled:
+        if supplied_subtitles and (job_dir / supplied_subtitles).is_file():
+            subtitle_path = str(job_dir / supplied_subtitles)
+        elif audio_path and captions_enabled:
             candidate = job_dir / "audio_captions.ass"
             subtitle_count = generate_ass_captions(
                 audio_path,
