@@ -73,8 +73,8 @@ def create_job():
     if not authorized():
         return jsonify({"error": "unauthorized"}), 401
     operation = (request.form.get("operation") or "").strip().lower()
-    if operation not in {"render", "subtitle", "burn_subtitle", "upscale", "edit", "join"}:
-        return jsonify({"error": "operation must be render, subtitle, burn_subtitle, upscale, edit, or join"}), 400
+    if operation not in {"render", "subtitle", "burn_subtitle", "upscale", "edit", "enhance", "join"}:
+        return jsonify({"error": "operation must be render, subtitle, burn_subtitle, upscale, edit, enhance, or join"}), 400
     job_id = uuid.uuid4().hex
     directory = ROOT / job_id
     directory.mkdir(parents=True)

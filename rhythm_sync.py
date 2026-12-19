@@ -14,6 +14,7 @@ from subtitle_generator import (
     _render_caption_png,
     _transcribe_words,
 )
+from video_enhancer import build_enhance_filter, strip_metadata_flags
 
 
 def _run(command: list[str]) -> None:
@@ -181,10 +182,16 @@ def _build_timed_clip(
     has_audio: bool,
 ) -> None:
     """Renders a single rhythm-timed clip with normalized framing, FPS, and optional ambient audio."""
+    enhance_vf = build_enhance_filter(
+        width,
+        height,
+        preset="cinema_warm",
+        zoom=1.06,
+        mirror=False,
+    )
     vf = (
         f"setpts=PTS/{speed},"
-        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height},setsar=1,fps={fps},"
+        f"{enhance_vf},fps={fps},"
         f"tpad=stop_mode=clone:stop_duration={target_dur:.3f},"
         f"trim=duration={target_dur:.3f},setpts=PTS-STARTPTS,format=yuv420p"
     )
@@ -202,6 +209,7 @@ def _build_timed_clip(
             "-vf", vf, "-af", af,
             "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            *strip_metadata_flags(),
             out_clip,
         ]
     elif keep_ambient:
@@ -211,12 +219,13 @@ def _build_timed_clip(
             "-vf", vf,
             "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-            "-shortest", out_clip,
+            "-shortest", *strip_metadata_flags(), out_clip,
         ]
     else:
         cmd += [
             "-vf", vf, "-an",
             "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+            *strip_metadata_flags(),
             out_clip,
         ]
 

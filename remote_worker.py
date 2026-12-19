@@ -26,6 +26,7 @@ from photo_video import (
     SECONDS_PER_PHOTO,
     build_photo_video_ffmpeg_command,
 )
+from video_enhancer import build_enhance_filter, strip_metadata_flags
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
@@ -288,6 +289,39 @@ def edit_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     return output
 
 
+def enhance_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
+    """Apply the cinema visual pass to one video while preserving its audio."""
+    source = job_dir / files["input"]
+    output = job_dir / "enhanced.mp4"
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", str(source),
+        ], capture_output=True, text=True, check=False,
+    )
+    try:
+        width, height = (int(value) for value in probe.stdout.strip().split("x", 1))
+    except (TypeError, ValueError):
+        width, height = 1920, 1080
+    width -= width % 2
+    height -= height % 2
+    vf = build_enhance_filter(
+        max(2, width), max(2, height),
+        preset=str(options.get("preset", "cinema_warm")),
+        zoom=float(options.get("zoom", 1.06)),
+        mirror=bool(options.get("mirror", False)),
+    )
+    run_ffmpeg([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-i", str(source), "-vf", vf,
+        "-map", "0:v:0", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        *strip_metadata_flags(), str(output),
+    ])
+    return output
+
+
 def burn_subtitle_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     """Burn Heroku-generated ASS captions into a video without transcribing."""
     source = job_dir / files["input"]
@@ -426,6 +460,8 @@ def main() -> None:
         output = upscale_job(job_dir, spec["files"], spec.get("options") or {})
     elif operation == "edit":
         output = edit_job(job_dir, spec["files"], spec.get("options") or {})
+    elif operation == "enhance":
+        output = enhance_job(job_dir, spec["files"], spec.get("options") or {})
     elif operation == "join":
         output = join_job(job_dir, spec["files"], spec.get("options") or {})
     else:
