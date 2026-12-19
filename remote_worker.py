@@ -265,13 +265,30 @@ def upscale_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             "-frames:v", "1", "-q:v", "2", str(output),
         ])
     else:
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", str(source),
+            ], capture_output=True, text=True, check=False,
+        )
+        try:
+            source_width, source_height = (
+                int(value) for value in probe.stdout.strip().split("x", 1)
+            )
+        except (TypeError, ValueError):
+            source_width, source_height = 1920, 1080
+        target_width, target_height = (2160, 3840) if source_height > source_width else (3840, 2160)
         run_ffmpeg([
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-            "-vf", "scale=3840:2160:force_original_aspect_ratio=increase:flags=lanczos,crop=3840:2160:(iw-3840)/2:(ih-2160)/2,unsharp=5:5:0.35:5:5:0,format=yuv420p",
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-fflags", "+genpts", "-i", str(source),
+            "-vf", f"scale={target_width}:{target_height}:force_original_aspect_ratio=increase:flags=lanczos,crop={target_width}:{target_height}:(iw-{target_width})/2:(ih-{target_height})/2,unsharp=5:5:0.35:5:5:0,format=yuv420p,setpts=PTS-STARTPTS",
             "-map", "0:v:0", "-map", "0:a?",
             "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-profile:v", "high", "-pix_fmt", "yuv420p",
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-            "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-movflags", "+faststart", str(output),
+            "-fps_mode", "cfr",
+            "-af", "aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS",
+            "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-ac", "2",
+            "-shortest", "-movflags", "+faststart", "-avoid_negative_ts", "make_zero", str(output),
         ])
     return output
 
