@@ -1,0 +1,38 @@
+.git
+.gitignore
+.env
+.env.*
+
+# Runtime and downloaded data
+temp/
+model_cache/
+downloads/
+jobs/
+http_jobs/
+
+# Python and test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local media and generated outputs
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.avi
+*.wav
+*.mp3
+*.ogg
+*.jpg
+*.jpeg
+*.png
+*.zip
+
+# Local logs and editor files
+*.log
+.DS_Store
+.vscode/
+.idea/
