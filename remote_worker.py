@@ -311,12 +311,21 @@ def enhance_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         zoom=float(options.get("zoom", 1.06)),
         mirror=bool(options.get("mirror", False)),
     )
+    # Use a higher target bitrate for the new visual encode while keeping 4K
+    # jobs bounded. This is quality-oriented, not a way to restore detail
+    # already lost in a compressed source.
+    video_bitrate = max(12_000_000, min(60_000_000, int(width * height * 0.006)))
+    max_video_bitrate = min(75_000_000, int(video_bitrate * 1.25))
+    buffer_size = min(120_000_000, video_bitrate * 2)
     run_ffmpeg([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-i", str(source), "-vf", vf,
         "-map", "0:v:0", "-map", "0:a?",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-c:v", "libx264", "-preset", "slow", "-b:v", str(video_bitrate),
+        "-maxrate", str(max_video_bitrate), "-bufsize", str(buffer_size),
+        "-profile:v", "high", "-pix_fmt", "yuv420p",
+        "-af", "loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95",
+        "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-ac", "2",
         *strip_metadata_flags(), str(output),
     ])
     return output
