@@ -303,10 +303,14 @@ def enhance_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         width, height = (int(value) for value in probe.stdout.strip().split("x", 1))
     except (TypeError, ValueError):
         width, height = 1920, 1080
-    width -= width % 2
-    height -= height % 2
+    # Always produce a UHD master while preserving the source orientation.
+    # Landscape becomes 3840x2160; portrait becomes 2160x3840.
+    if height > width:
+        width, height = 2160, 3840
+    else:
+        width, height = 3840, 2160
     vf = build_enhance_filter(
-        max(2, width), max(2, height),
+        width, height,
         preset=str(options.get("preset", "cinema_warm")),
         zoom=float(options.get("zoom", 1.06)),
         mirror=bool(options.get("mirror", False)),
