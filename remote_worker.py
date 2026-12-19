@@ -314,7 +314,7 @@ def enhance_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         preset=str(options.get("preset", "cinema_warm")),
         zoom=float(options.get("zoom", 1.06)),
         mirror=bool(options.get("mirror", False)),
-    )
+    ) + ",setpts=PTS-STARTPTS"
     # Use a higher target bitrate for the new visual encode while keeping 4K
     # jobs bounded. This is quality-oriented, not a way to restore detail
     # already lost in a compressed source.
@@ -323,14 +323,16 @@ def enhance_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     buffer_size = min(120_000_000, video_bitrate * 2)
     run_ffmpeg([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-fflags", "+genpts",
         "-i", str(source), "-vf", vf,
         "-map", "0:v:0", "-map", "0:a?",
         "-c:v", "libx264", "-preset", "slow", "-b:v", str(video_bitrate),
         "-maxrate", str(max_video_bitrate), "-bufsize", str(buffer_size),
         "-profile:v", "high", "-pix_fmt", "yuv420p",
-        "-af", "loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95",
+        "-fps_mode", "cfr",
+        "-af", "aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95",
         "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-ac", "2",
-        *strip_metadata_flags(), str(output),
+        "-shortest", *strip_metadata_flags(), "-avoid_negative_ts", "make_zero", str(output),
     ])
     return output
 
