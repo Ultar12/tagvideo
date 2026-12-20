@@ -37,6 +37,20 @@ def run_ffmpeg(args: list[str]) -> None:
         raise RuntimeError(process.stderr[-2000:])
 
 
+def normalize_join_audio(source: Path, output: Path) -> Path:
+    """Normalize joined dialogue/native audio to a consistent -14 LUFS level."""
+    run_ffmpeg([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-i", str(source),
+        "-map", "0:v:0", "-map", "0:a?",
+        "-c:v", "copy",
+        "-af", "loudnorm=I=-14:TP=-1.0:LRA=11",
+        "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart", str(output),
+    ])
+    return output
+
+
 def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     source = job_dir / files["input"]
     output = job_dir / "output.mp4"
@@ -442,7 +456,7 @@ def join_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         raise ValueError("mode must be 'action' or 'story'.")
     default_duration = 0.70 if mode == "story" else 0.60
     if voiceover and voiceover.is_file():
-        return stitch_rhythm_movie(
+        rhythm_output = stitch_rhythm_movie(
             clips,
             voiceover,
             output,
@@ -453,6 +467,9 @@ def join_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             keep_ambient=not bool(options.get("mute_audio", False)),
             burn_subtitles=True,
         )
+        normalized_output = job_dir / "joined_normalized.mp4"
+        normalize_join_audio(Path(rhythm_output), normalized_output)
+        return normalized_output
 
     stitch_clips_join(
         clips,
@@ -467,10 +484,13 @@ def join_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         width=width,
         height=height,
     )
+    normalized_stitched = job_dir / "stitched_normalized.mp4"
+    normalize_join_audio(stitched, normalized_stitched)
     burn_dialogue_subtitles(
-        stitched, output, mute_audio=bool(options.get("mute_audio", False)),
+        normalized_stitched, output, mute_audio=bool(options.get("mute_audio", False)),
     )
     stitched.unlink(missing_ok=True)
+    normalized_stitched.unlink(missing_ok=True)
     return output
 
 

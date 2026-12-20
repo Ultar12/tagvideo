@@ -158,10 +158,14 @@ def stitch_clips_join(
             normalized_path = work_dir / f"norm_{index:04d}.mp4"
 
             if keep_audio and has_audio:
+                fade_out_start = max(0.0, duration - 0.018)
                 command = [
                     "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(clip),
                     "-vf", filter_video,
-                    "-af", "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo",
+                    "-af", (
+                        "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                        f"afade=t=in:st=0:d=0.015,afade=t=out:st={fade_out_start:.4f}:d=0.018"
+                    ),
                     "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-b:a", "256k", "-ar", "48000", str(normalized_path),
                 ]
