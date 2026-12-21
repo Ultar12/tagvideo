@@ -21,6 +21,29 @@ def _run(command: list[str]) -> None:
         raise RuntimeError((result.stderr or result.stdout)[-2500:] or "FFmpeg failed")
 
 
+def _concat_fallback(clip_paths: list[Path], output_path: Path, keep_audio: bool) -> None:
+    """Join already-normalized clips when a complex xfade graph is rejected."""
+    concat_file = output_path.with_suffix(".fallback.concat.txt")
+    concat_file.write_text(
+        "\n".join(f"file '{path.resolve()}'" for path in clip_paths) + "\n",
+        encoding="utf-8",
+    )
+    try:
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "concat", "-safe", "0", "-i", str(concat_file),
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        ]
+        if keep_audio:
+            command += ["-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2"]
+        else:
+            command += ["-an"]
+        command += ["-movflags", "+faststart", str(output_path)]
+        _run(command)
+    finally:
+        concat_file.unlink(missing_ok=True)
+
+
 def _probe_clip(path: str | Path) -> tuple[int, int, float, bool]:
     """Return (width, height, duration_seconds, has_audio)."""
     source = str(path)
@@ -105,7 +128,14 @@ def _blend_batch(
     if keep_audio:
         command += ["-map", "[aout]", "-c:a", "aac", "-b:a", "256k", "-ar", "48000"]
     command += ["-movflags", "+faststart", str(output_path)]
-    _run(command)
+    try:
+        _run(command)
+    except RuntimeError:
+        # Some source combinations still make FFmpeg reject the transition
+        # graph despite normalized streams. A clean hard-cut fallback keeps
+        # the job usable and lets the subtitle pass run.
+        output_path.unlink(missing_ok=True)
+        _concat_fallback(clip_paths, output_path, keep_audio)
     return running_dur
 
 
