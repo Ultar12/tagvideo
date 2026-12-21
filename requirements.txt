@@ -4,8 +4,9 @@ pydantic
 Flask==3.1.3
 gunicorn==27.0.1
 faster-whisper==1.2.1
-# faster-whisper 1.2.1 passes metadata_errors to av.open().
-av>=14.0.0,<15
+# faster-whisper 1.2.1 passes metadata_errors to av.open(); PyAV 13.1.0
+# retains that API and ships a prebuilt Python 3.12 Linux wheel.
+av==13.1.0
 Pillow
 
 numpy
