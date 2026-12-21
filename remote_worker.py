@@ -486,9 +486,12 @@ def join_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     )
     normalized_stitched = job_dir / "stitched_normalized.mp4"
     normalize_join_audio(stitched, normalized_stitched)
-    burn_dialogue_subtitles(
+    subtitles_added = burn_dialogue_subtitles(
         normalized_stitched, output, mute_audio=bool(options.get("mute_audio", False)),
+        strict=True,
     )
+    if not subtitles_added:
+        raise RuntimeError("Speech was present but no subtitles were generated for the joined video.")
     stitched.unlink(missing_ok=True)
     normalized_stitched.unlink(missing_ok=True)
     return output

@@ -236,6 +236,7 @@ def burn_dialogue_subtitles(
     output_video: str | Path,
     *,
     mute_audio: bool = False,
+    strict: bool = False,
 ) -> bool:
     """Transcribe dialogue offline with Whisper and overlay burned-in PNG captions."""
     source, output = Path(input_video), Path(output_video)
@@ -271,10 +272,12 @@ def burn_dialogue_subtitles(
                     file=sys.stderr,
                     flush=True,
                 )
-                if os.getenv("SUBTITLE_STRICT", "0").strip().lower() in {"1", "true", "yes"}:
+                if strict or os.getenv("SUBTITLE_STRICT", "0").strip().lower() in {"1", "true", "yes"}:
                     raise
 
         if not captions:
+            if strict:
+                raise RuntimeError("No clear speech was detected or subtitle transcription failed.")
             if not mute_audio:
                 if source.resolve() != output.resolve():
                     shutil.copy2(source, output)
