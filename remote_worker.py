@@ -64,15 +64,15 @@ def build_continuous_video_command(
         video_filter += f",ass=filename='{escaped}'"
     command.extend(["-vf", video_filter, "-map", "0:v:0"])
     if audio_path:
-        command.extend(["-map", "1:a:0", "-c:a", "aac", "-b:a", "256k", "-ar", "48000"])
+        command.extend(["-map", "1:a:0", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2"])
     elif keep_source_audio:
         # A source audio stream can be shorter than its video stream; pad it so
         # -shortest does not cut the continuous picture off at the audio end.
-        command.extend(["-map", "0:a:0?", "-af", "apad", "-c:a", "aac", "-b:a", "256k", "-ar", "48000"])
+        command.extend(["-map", "0:a:0?", "-af", "apad", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2"])
     else:
         command.append("-an")
     command.extend([
-        "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-profile:v", "main",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-shortest", output_path,
     ])
     return command
@@ -150,12 +150,12 @@ def build_static_photo_audio_command(
     command.extend(["-filter_complex", ";".join(filters), "-map", f"[{video_label}]"])
     if audio_path:
         command.extend([
-            "-map", f"{len(image_paths)}:a:0", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-shortest",
+            "-map", f"{len(image_paths)}:a:0", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2", "-shortest",
         ])
     else:
         command.append("-an")
     command.extend([
-        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-profile:v", "main", "-pix_fmt", "yuv420p",
         "-r", str(fps), "-movflags", "+faststart", output_path,
     ])
     return command

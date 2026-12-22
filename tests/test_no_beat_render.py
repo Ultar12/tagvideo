@@ -12,13 +12,16 @@ class NoBeatRenderTests(unittest.TestCase):
             "source.mp4",
             "output.mp4",
             audio_path="music.mp3",
-            width=1080,
-            height=1920,
+            width=1440,
+            height=2560,
         )
         joined = " ".join(command)
         self.assertIn("-map 0:v:0", joined)
         self.assertIn("-map 1:a:0", joined)
         self.assertIn("-shortest", command)
+        self.assertIn("1440:2560", joined)
+        self.assertIn("-profile:v main", joined)
+        self.assertIn("-ac 2", joined)
         self.assertNotIn("atrim", joined)
         self.assertNotIn("-ss", command)
 
@@ -69,7 +72,7 @@ class NoBeatRenderTests(unittest.TestCase):
                 result = render_job(
                     temp,
                     {"input": "photo.jpg", "audio": "music.mp3"},
-                    {"media": ["photo.jpg", "photo2.jpg"], "no_beat_cut": True, "width": 1080, "height": 1920},
+                    {"media": ["photo.jpg", "photo2.jpg"], "no_beat_cut": True, "width": 1440, "height": 2560},
                 )
 
             self.assertEqual(result.read_bytes(), b"slideshow")
@@ -81,18 +84,23 @@ class NoBeatRenderTests(unittest.TestCase):
             self.assertNotIn("-stream_loop", command)
             self.assertEqual(command.count("21.125000"), 2)
             self.assertIn("2:a:0", command)
+            self.assertIn("1440:2560", joined)
+            self.assertIn("-profile:v main", joined)
+            self.assertIn("-ac 2", joined)
             self.assertIn("-shortest", command)
 
     def test_static_photo_audio_command_has_no_zoom_or_transition_effects(self):
         with patch("remote_worker.probe_media_duration", return_value=18.0):
             command = build_static_photo_audio_command(
-                ["photo.jpg"], "output.mp4", audio_path="voice.wav", width=1080, height=1920
+                ["photo.jpg"], "output.mp4", audio_path="voice.wav", width=1440, height=2560
             )
         joined = " ".join(command)
         self.assertIn("18.250000", command)
         self.assertNotIn("zoompan", joined)
         self.assertNotIn("xfade", joined)
         self.assertNotIn("-stream_loop", command)
+        self.assertIn("1440:2560", joined)
+        self.assertIn("-profile:v main", joined)
 
     def test_continuous_video_source_audio_is_preserved_without_music(self):
         command = build_continuous_video_command(
