@@ -66,7 +66,9 @@ def build_continuous_video_command(
     if audio_path:
         command.extend(["-map", "1:a:0", "-c:a", "aac", "-b:a", "256k", "-ar", "48000"])
     elif keep_source_audio:
-        command.extend(["-map", "0:a:0?", "-c:a", "aac", "-b:a", "256k", "-ar", "48000"])
+        # A source audio stream can be shorter than its video stream; pad it so
+        # -shortest does not cut the continuous picture off at the audio end.
+        command.extend(["-map", "0:a:0?", "-af", "apad", "-c:a", "aac", "-b:a", "256k", "-ar", "48000"])
     else:
         command.append("-an")
     command.extend([

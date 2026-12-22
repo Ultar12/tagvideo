@@ -84,6 +84,8 @@ class NoBeatRenderTests(unittest.TestCase):
             keep_source_audio=True,
         )
         self.assertIn("0:a:0?", command)
+        self.assertIn("-af", command)
+        self.assertIn("apad", command)
         self.assertNotIn("-an", command)
 
 
