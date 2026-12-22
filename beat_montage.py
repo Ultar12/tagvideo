@@ -86,14 +86,46 @@ def prepare_music_track(
     return _get_duration(out_audio_path)
 
 
+def _select_spaced_cut_times(
+    candidate_peaks: list[tuple[float, float]],
+    *,
+    min_gap_sec: float = 2.0,
+    max_gap_sec: float = 3.0,
+    max_count: int = MAX_BEATS,
+) -> list[float]:
+    """Choose strong real music hits in rolling 2–3 second cut windows."""
+    if min_gap_sec <= 0 or max_gap_sec < min_gap_sec:
+        raise ValueError("Beat cut spacing must have a positive minimum and a maximum no smaller than it.")
+    remaining = sorted(candidate_peaks, key=lambda item: item[0])
+    selected: list[float] = []
+    last_cut = 0.0
+    target_gap = (min_gap_sec + max_gap_sec) / 2.0
+    while remaining and len(selected) < max_count:
+        eligible = [item for item in remaining if item[0] >= last_cut + min_gap_sec]
+        if not eligible:
+            break
+        in_window = [item for item in eligible if item[0] <= last_cut + max_gap_sec]
+        if not in_window:
+            break
+        pool = in_window
+        chosen = max(pool, key=lambda item: (item[1], -abs(item[0] - (last_cut + target_gap))))
+        selected.append(chosen[0])
+        last_cut = chosen[0]
+        remaining = [item for item in remaining if item[0] > last_cut]
+    return [round(timestamp, 3) for timestamp in selected]
+
+
 def detect_bass_beats(
     audio_path: str,
-    min_gap_sec: float = 0.36,
+    min_gap_sec: float = 2.0,
     sensitivity: float = 0.86,
+    max_gap_sec: float = 3.0,
 ) -> list[float]:
-    """Detect strong kick-like hits instead of every low-frequency fluctuation."""
+    """Detect strong bass hits, then keep them roughly 2–3 seconds apart."""
     if not 0.0 < sensitivity < 1.0:
         raise ValueError("Beat sensitivity must be between 0 and 1.")
+    if min_gap_sec <= 0 or max_gap_sec < min_gap_sec:
+        raise ValueError("Beat cut spacing must have a positive minimum and a maximum no smaller than it.")
     sample_rate = 8000
     raw = subprocess.run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", audio_path,
@@ -122,35 +154,24 @@ def detect_bass_beats(
     if peak <= 0:
         return []
     threshold = float(np.quantile(flux, sensitivity))
-    min_gap_frames = max(1, int(min_gap_sec * sample_rate / hop))
     candidates = [
         index for index in range(1, len(flux) - 1)
         if flux[index] >= threshold
         and flux[index] >= flux[index - 1]
         and flux[index] > flux[index + 1]
     ]
-    # Rank all qualified peaks globally, then suppress only nearby duplicates.
-    # This deliberately does not take every Nth beat or the first MAX_BEATS:
-    # the selected set is the strongest musical impacts across the whole song.
-    ranked = sorted(candidates, key=lambda index: float(flux[index]), reverse=True)
-    selected: list[int] = []
-    for index in ranked:
-        if all(abs(index - previous) >= min_gap_frames for previous in selected):
-            selected.append(index)
-        if len(selected) >= MAX_BEATS:
-            break
-    selected.sort()
-    return [
-        round(index * hop / sample_rate, 3)
-        for index in selected
-        if index * hop / sample_rate >= 0.6
-    ]
+    peaks = [(index * hop / sample_rate, float(flux[index])) for index in candidates]
+    return _select_spaced_cut_times(
+        peaks,
+        min_gap_sec=min_gap_sec,
+        max_gap_sec=max_gap_sec,
+    )
 
 
 def find_repeating_music_cuts(
     music_path: str,
-    min_loop_sec: float = 2.5,
-    max_loop_sec: float = 8.5,
+    min_loop_sec: float = 2.0,
+    max_loop_sec: float = 3.0,
     similarity_threshold: float = 0.62,
 ) -> dict:
     """Find recurring melodic/harmonic phrase starts, ignoring bass-hit loudness."""
@@ -422,10 +443,11 @@ def build_single_video_beat_edit(
         "-ar", "48000", str(timeline_audio),
     ])
     _run(fit_audio_command, timeout=900)
-    # Preserve the original single-video beat-study behavior: analyze the full
-    # bass rhythm and cut on the detected beat boundaries. The old sparse
-    # 1.2-second filter made a single video look almost uncut.
-    beats = detect_bass_beats(str(timeline_audio))
+    # Analyze the full soundtrack, but only cut on a strong hit about every
+    # 2–3 seconds so fast music does not trigger rapid-fire edits.
+    beats = detect_bass_beats(
+        str(timeline_audio), min_gap_sec=2.0, sensitivity=0.90, max_gap_sec=3.0
+    )
 
     total_frames = max(1, round(total_duration * fps))
     beat_frames = sorted({
@@ -802,9 +824,8 @@ def build_mixed_media_montage(
         beats = motif["cut_times"]
     elif cut_mode == "bass":
         motif = None
-        # Use the normal beat detector spacing for mixed video albums. The
-        # deliberately sparse 1.2s spacing is appropriate for single-video
-        # reference edits, but makes a mixed montage look almost uncut.
+        # Use the same music-studied 2–3 second cut spacing as every other
+        # bass-synced montage route.
         beats = detect_bass_beats(master_audio)
     else:
         raise ValueError("cut_mode must be 'bass' or 'motif'.")

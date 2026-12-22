@@ -44,7 +44,8 @@ class SingleVideoBeatEditTests(unittest.TestCase):
             self.assertEqual(video_result.returncode, 0, video_result.stderr[-1000:])
             _make_media(music, "sine=frequency=70:sample_rate=48000:duration=2.0")
 
-            with patch("beat_montage.detect_bass_beats", return_value=[1.03, 4.51, 9.04, 16.52]) as detect:
+            beat_times = [2.03, 4.51, 7.04, 9.52, 12.04, 14.52, 17.04]
+            with patch("beat_montage.detect_bass_beats", return_value=beat_times) as detect:
                 output = temp / "edited.mp4"
                 result = build_single_video_beat_edit(
                     str(video),
@@ -59,9 +60,12 @@ class SingleVideoBeatEditTests(unittest.TestCase):
                     fps=15,
                 )
 
-            self.assertEqual(result["beat_cuts"], 4)
-            self.assertEqual(result["transition"], "mostly hard cuts with one brief motion-blur smear")
-            detect.assert_called_once_with(str(temp / "work" / "timeline_audio.m4a"), min_gap_sec=1.2, sensitivity=0.90)
+            self.assertEqual(result["beat_cuts"], len(beat_times))
+            self.assertEqual(result["transition"], "clean hard cuts")
+            detect.assert_called_once_with(
+                str(temp / "work" / "timeline_audio.m4a"),
+                min_gap_sec=2.0, sensitivity=0.90, max_gap_sec=3.0,
+            )
             probe = subprocess.run(
                 [
                     "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height",
