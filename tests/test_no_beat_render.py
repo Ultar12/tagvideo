@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from remote_worker import build_continuous_video_command, render_job
+from remote_worker import build_continuous_video_command, build_static_photo_audio_command, render_job
 
 
 class NoBeatRenderTests(unittest.TestCase):
@@ -53,7 +53,7 @@ class NoBeatRenderTests(unittest.TestCase):
             self.assertIn("1:a:0", command)
             self.assertIn("-shortest", command)
 
-    def test_worker_routes_photo_album_to_regular_slideshow_without_beat_montage(self):
+    def test_worker_routes_photo_album_to_full_length_static_slideshow(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-no-beat-photos-") as temp_dir:
             temp = Path(temp_dir)
             (temp / "photo.jpg").write_bytes(b"photo")
@@ -65,7 +65,7 @@ class NoBeatRenderTests(unittest.TestCase):
 
             with patch("remote_worker.run_ffmpeg", side_effect=fake_ffmpeg) as ffmpeg, patch(
                 "remote_worker.build_beat_montage", side_effect=AssertionError("beat montage called")
-            ):
+            ), patch("remote_worker.probe_media_duration", return_value=42.0) as probe:
                 result = render_job(
                     temp,
                     {"input": "photo.jpg", "audio": "music.mp3"},
@@ -74,8 +74,25 @@ class NoBeatRenderTests(unittest.TestCase):
 
             self.assertEqual(result.read_bytes(), b"slideshow")
             command = ffmpeg.call_args.args[0]
-            self.assertIn("xfade", " ".join(command))
-            self.assertIn("-stream_loop", command)
+            joined = " ".join(command)
+            probe.assert_called_once_with(str(temp / "music.mp3"))
+            self.assertNotIn("zoompan", joined)
+            self.assertNotIn("xfade", joined)
+            self.assertNotIn("-stream_loop", command)
+            self.assertEqual(command.count("21.125000"), 2)
+            self.assertIn("2:a:0", command)
+            self.assertIn("-shortest", command)
+
+    def test_static_photo_audio_command_has_no_zoom_or_transition_effects(self):
+        with patch("remote_worker.probe_media_duration", return_value=18.0):
+            command = build_static_photo_audio_command(
+                ["photo.jpg"], "output.mp4", audio_path="voice.wav", width=1080, height=1920
+            )
+        joined = " ".join(command)
+        self.assertIn("18.250000", command)
+        self.assertNotIn("zoompan", joined)
+        self.assertNotIn("xfade", joined)
+        self.assertNotIn("-stream_loop", command)
 
     def test_continuous_video_source_audio_is_preserved_without_music(self):
         command = build_continuous_video_command(

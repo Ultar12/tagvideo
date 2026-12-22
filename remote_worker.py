@@ -78,6 +78,89 @@ def build_continuous_video_command(
     return command
 
 
+def probe_media_duration(media_path: str) -> float:
+    """Return a media container's full duration in seconds."""
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", media_path,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr[-1000:] or "Could not read the audio duration.")
+    try:
+        duration = float(result.stdout.strip())
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Could not read the audio duration.") from exc
+    if duration <= 0:
+        raise RuntimeError("The audio file has no playable duration.")
+    return duration
+
+
+def build_static_photo_audio_command(
+    image_paths: list[str],
+    output_path: str,
+    *,
+    audio_path: str | None = None,
+    seconds_per_photo: float = 5.0,
+    subtitle_path: str | None = None,
+    width: int = 1920,
+    height: int = 1080,
+    fps: int = 30,
+) -> list[str]:
+    """Render still photos without motion/effects and keep the full audio track."""
+    if not image_paths:
+        raise ValueError("At least one photo is required for a slideshow.")
+    total_duration = probe_media_duration(audio_path) if audio_path else max(1.0, float(seconds_per_photo)) * len(image_paths)
+    # Extend the still-picture timeline slightly beyond the audio so frame-rate
+    # rounding cannot make -shortest shave off the end of the supplied track.
+    segment_duration = (total_duration + 0.25) / len(image_paths)
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    for image_path in image_paths:
+        command.extend([
+            "-loop", "1", "-framerate", str(fps), "-t", f"{segment_duration:.6f}",
+            "-i", image_path,
+        ])
+    if audio_path:
+        command.extend(["-i", audio_path])
+
+    filters = []
+    for index in range(len(image_paths)):
+        filters.append(
+            f"[{index}:v]scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={int(width)}:{int(height)},setsar=1,fps={int(fps)},format=yuv420p,setpts=PTS-STARTPTS[v{index}]"
+        )
+    if len(image_paths) == 1:
+        video_label = "v0"
+    else:
+        concat_inputs = "".join(f"[v{index}]" for index in range(len(image_paths)))
+        filters.append(f"{concat_inputs}concat=n={len(image_paths)}:v=1:a=0[vout]")
+        video_label = "vout"
+    if subtitle_path:
+        escaped = str(subtitle_path).replace("\\", "\\\\")
+        for char in (":", ",", "'", "[", "]"):
+            escaped = escaped.replace(char, "\\" + char)
+        filters.append(f"[{video_label}]ass=filename='{escaped}'[captioned]")
+        video_label = "captioned"
+
+    command.extend(["-filter_complex", ";".join(filters), "-map", f"[{video_label}]"])
+    if audio_path:
+        command.extend([
+            "-map", f"{len(image_paths)}:a:0", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-shortest",
+        ])
+    else:
+        command.append("-an")
+    command.extend([
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-r", str(fps), "-movflags", "+faststart", output_path,
+    ])
+    return command
+
+
 def normalize_join_audio(source: Path, output: Path) -> Path:
     """Normalize joined dialogue/native audio to a consistent -14 LUFS level."""
     run_ffmpeg([
@@ -127,14 +210,11 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                 if not subtitle_count:
                     raise RuntimeError("No clear speech was detected in the voiceover.")
                 subtitle_path = str(candidate)
-            duration = max(SECONDS_PER_PHOTO, float(options.get("duration_per_image", SECONDS_PER_PHOTO)))
-            duration = min(duration, max(1.0, float(options.get("max_output_seconds", 60.0))) / max(1, len(inputs)))
-            run_ffmpeg(build_photo_video_ffmpeg_command(
+            run_ffmpeg(build_static_photo_audio_command(
                 [str(job_dir / name) for name in inputs],
                 str(output),
-                audio_path,
-                loop_audio=not bool(options.get("voiceover")),
-                seconds_per_photo=duration,
+                audio_path=audio_path,
+                seconds_per_photo=max(SECONDS_PER_PHOTO, float(options.get("duration_per_image", SECONDS_PER_PHOTO))),
                 subtitle_path=subtitle_path,
                 width=int(options.get("width", 1920)),
                 height=int(options.get("height", 1080)),
