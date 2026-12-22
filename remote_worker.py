@@ -37,6 +37,45 @@ def run_ffmpeg(args: list[str]) -> None:
         raise RuntimeError(process.stderr[-2000:])
 
 
+def build_continuous_video_command(
+    video_path: str,
+    output_path: str,
+    *,
+    audio_path: str | None = None,
+    keep_source_audio: bool = False,
+    subtitle_path: str | None = None,
+    width: int = 1920,
+    height: int = 1080,
+) -> list[str]:
+    """Render one source video continuously, without beat analysis or cuts."""
+    if audio_path and keep_source_audio:
+        raise ValueError("Choose either a supplied soundtrack or the source audio.")
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", video_path]
+    if audio_path:
+        command.extend(["-stream_loop", "-1", "-i", audio_path])
+    video_filter = (
+        f"scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={int(width)}:{int(height)},setsar=1,format=yuv420p"
+    )
+    if subtitle_path:
+        escaped = str(subtitle_path).replace("\\", "\\\\")
+        for char in (":", ",", "'", "[", "]"):
+            escaped = escaped.replace(char, "\\" + char)
+        video_filter += f",ass=filename='{escaped}'"
+    command.extend(["-vf", video_filter, "-map", "0:v:0"])
+    if audio_path:
+        command.extend(["-map", "1:a:0", "-c:a", "aac", "-b:a", "256k", "-ar", "48000"])
+    elif keep_source_audio:
+        command.extend(["-map", "0:a:0?", "-c:a", "aac", "-b:a", "256k", "-ar", "48000"])
+    else:
+        command.append("-an")
+    command.extend([
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-shortest", output_path,
+    ])
+    return command
+
+
 def normalize_join_audio(source: Path, output: Path) -> Path:
     """Normalize joined dialogue/native audio to a consistent -14 LUFS level."""
     run_ffmpeg([
@@ -73,6 +112,45 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     # This is the canonical TG_TAG slideshow path. Heroku owns voiceover
     # transcription; tagvideo owns rendering and burns the supplied ASS file.
     all_images = all(Path(str(name)).suffix.lower() in IMAGE_EXTS - {".bmp"} for name in inputs)
+    if options.get("no_beat_cut"):
+        if all_images:
+            if audio_path and captions_enabled and subtitle_path is None:
+                candidate = job_dir / "audio_captions.ass"
+                subtitle_count = generate_ass_captions(
+                    audio_path,
+                    str(candidate),
+                    playres_width=int(options.get("width", 1920)),
+                    playres_height=int(options.get("height", 1080)),
+                )
+                if not subtitle_count:
+                    raise RuntimeError("No clear speech was detected in the voiceover.")
+                subtitle_path = str(candidate)
+            duration = max(SECONDS_PER_PHOTO, float(options.get("duration_per_image", SECONDS_PER_PHOTO)))
+            duration = min(duration, max(1.0, float(options.get("max_output_seconds", 60.0))) / max(1, len(inputs)))
+            run_ffmpeg(build_photo_video_ffmpeg_command(
+                [str(job_dir / name) for name in inputs],
+                str(output),
+                audio_path,
+                loop_audio=not bool(options.get("voiceover")),
+                seconds_per_photo=duration,
+                subtitle_path=subtitle_path,
+                width=int(options.get("width", 1920)),
+                height=int(options.get("height", 1080)),
+            ))
+            return output
+        if len(inputs) != 1:
+            raise RuntimeError("No-beat mode supports one video clip or a photo album.")
+        run_ffmpeg(build_continuous_video_command(
+            str(job_dir / str(inputs[0])),
+            str(output),
+            audio_path=audio_path,
+            keep_source_audio=bool(options.get("keep_source_audio")),
+            subtitle_path=subtitle_path,
+            width=int(options.get("width", 1920)),
+            height=int(options.get("height", 1080)),
+        ))
+        return output
+
     if all_images:
         output = job_dir / "output.mp4"
         if audio_path and captions_enabled and subtitle_path is None:

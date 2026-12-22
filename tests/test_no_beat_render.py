@@ -1,0 +1,91 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from remote_worker import build_continuous_video_command, render_job
+
+
+class NoBeatRenderTests(unittest.TestCase):
+    def test_continuous_video_command_maps_source_and_music_without_cut_filters(self):
+        command = build_continuous_video_command(
+            "source.mp4",
+            "output.mp4",
+            audio_path="music.mp3",
+            width=1080,
+            height=1920,
+        )
+        joined = " ".join(command)
+        self.assertIn("-map 0:v:0", joined)
+        self.assertIn("-map 1:a:0", joined)
+        self.assertIn("-shortest", command)
+        self.assertNotIn("atrim", joined)
+        self.assertNotIn("-ss", command)
+
+    def test_worker_routes_single_video_through_continuous_renderer(self):
+        with tempfile.TemporaryDirectory(prefix="tagvideo-no-beat-video-") as temp_dir:
+            temp = Path(temp_dir)
+            (temp / "source.mp4").write_bytes(b"source")
+            (temp / "music.mp3").write_bytes(b"music")
+
+            def fake_ffmpeg(command):
+                Path(command[-1]).write_bytes(b"rendered continuously")
+
+            with patch("remote_worker.run_ffmpeg", side_effect=fake_ffmpeg) as ffmpeg, patch(
+                "remote_worker.build_single_video_beat_edit", side_effect=AssertionError("beat editor called")
+            ), patch("remote_worker.build_beat_montage", side_effect=AssertionError("beat montage called")):
+                result = render_job(
+                    temp,
+                    {"input": "source.mp4", "audio": "music.mp3"},
+                    {
+                        "media": ["source.mp4"],
+                        "no_beat_cut": True,
+                        "single_video_beat_edit": True,
+                        "width": 1080,
+                        "height": 1920,
+                    },
+                )
+
+            self.assertEqual(result, temp / "output.mp4")
+            self.assertEqual(result.read_bytes(), b"rendered continuously")
+            command = ffmpeg.call_args.args[0]
+            self.assertIn("-map", command)
+            self.assertIn("1:a:0", command)
+            self.assertIn("-shortest", command)
+
+    def test_worker_routes_photo_album_to_regular_slideshow_without_beat_montage(self):
+        with tempfile.TemporaryDirectory(prefix="tagvideo-no-beat-photos-") as temp_dir:
+            temp = Path(temp_dir)
+            (temp / "photo.jpg").write_bytes(b"photo")
+            (temp / "photo2.jpg").write_bytes(b"photo two")
+            (temp / "music.mp3").write_bytes(b"music")
+
+            def fake_ffmpeg(command):
+                Path(command[-1]).write_bytes(b"slideshow")
+
+            with patch("remote_worker.run_ffmpeg", side_effect=fake_ffmpeg) as ffmpeg, patch(
+                "remote_worker.build_beat_montage", side_effect=AssertionError("beat montage called")
+            ):
+                result = render_job(
+                    temp,
+                    {"input": "photo.jpg", "audio": "music.mp3"},
+                    {"media": ["photo.jpg", "photo2.jpg"], "no_beat_cut": True, "width": 1080, "height": 1920},
+                )
+
+            self.assertEqual(result.read_bytes(), b"slideshow")
+            command = ffmpeg.call_args.args[0]
+            self.assertIn("xfade", " ".join(command))
+            self.assertIn("-stream_loop", command)
+
+    def test_continuous_video_source_audio_is_preserved_without_music(self):
+        command = build_continuous_video_command(
+            "source.mp4",
+            "output.mp4",
+            keep_source_audio=True,
+        )
+        self.assertIn("0:a:0?", command)
+        self.assertNotIn("-an", command)
+
+
+if __name__ == "__main__":
+    unittest.main()
