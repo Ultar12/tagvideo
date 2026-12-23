@@ -167,7 +167,6 @@ def build_photo_video_ffmpeg_command(
 BIBLE_XFADE_TRANSITIONS = (
     "fade", "dissolve", "smoothleft", "smoothright", "smoothup", "smoothdown",
 )
-BIBLE_XFADE_BATCH_SIZE = 8
 
 
 def build_bible_photo_video_ffmpeg_command(
@@ -257,39 +256,24 @@ def build_bible_photo_video_ffmpeg_command(
             f"setpts=PTS-STARTPTS,fps={fps},settb=AVTB,format=yuv420p[v{index}]"
         )
 
+    current = "v0"
     transition_order = list(BIBLE_XFADE_TRANSITIONS)
     random.Random(len(image_paths) * 3571 + round(duration_seconds)).shuffle(transition_order)
-    batch_outputs: list[str] = []
-    for batch_start in range(0, len(render_image_paths), BIBLE_XFADE_BATCH_SIZE):
-        batch_end = min(batch_start + BIBLE_XFADE_BATCH_SIZE, len(render_image_paths))
-        current = f"v{batch_start}"
-        for index in range(batch_start + 1, batch_end):
-            transition_index = index - 1
-            transition = (
-                transition_picker(BIBLE_XFADE_TRANSITIONS)
-                if transition_picker is not None
-                else transition_order[transition_index % len(transition_order)]
-            )
-            if transition not in BIBLE_XFADE_TRANSITIONS:
-                raise ValueError(f"Unsupported calm transition: {transition}")
-            next_label = f"joined{index}"
-            local_index = index - batch_start
-            offset = (seconds_per_photo - transition_seconds) * local_index
-            filters.append(
-                f"[{current}][v{index}]xfade=transition={transition}:"
-                f"duration={transition_seconds:.6f}:offset={offset:.6f}[{next_label}]"
-            )
-            current = next_label
-        batch_outputs.append(current)
-
-    if len(batch_outputs) > 1:
-        concat_inputs = "".join(f"[{label}]" for label in batch_outputs)
-        filters.append(
-            f"{concat_inputs}concat=n={len(batch_outputs)}:v=1:a=0[slideshow]"
+    for index in range(1, len(render_image_paths)):
+        transition = (
+            transition_picker(BIBLE_XFADE_TRANSITIONS)
+            if transition_picker is not None
+            else transition_order[(index - 1) % len(transition_order)]
         )
-        current = "slideshow"
-    else:
-        current = batch_outputs[0]
+        if transition not in BIBLE_XFADE_TRANSITIONS:
+            raise ValueError(f"Unsupported calm transition: {transition}")
+        next_label = f"joined{index}"
+        offset = (seconds_per_photo - transition_seconds) * index
+        filters.append(
+            f"[{current}][v{index}]xfade=transition={transition}:"
+            f"duration={transition_seconds:.6f}:offset={offset:.6f}[{next_label}]"
+        )
+        current = next_label
 
     subtitle_filter_path = _escape_filter_path(subtitle_path)
     filters.append(f"[{current}]ass=filename='{subtitle_filter_path}'[captioned]")
@@ -308,9 +292,8 @@ def build_bible_photo_video_ffmpeg_command(
         "alimiter=limit=0.95[aout]",
     ])
     command.extend([
-        # Limit parallel filter work and cap each xfade chain. Large Bible
-        # albums are concatenated from small transition batches so FFmpeg does
-        # not have to maintain one enormous sequential xfade graph.
+        # Keep filter work serial because every supplied image remains in the
+        # single continuous xfade graph.
         "-filter_complex_threads", "1",
         "-filter_complex", ";".join(filters), "-map", "[captioned]", "-map", "[aout]",
         "-t", f"{duration_seconds:.6f}", "-shortest",
