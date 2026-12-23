@@ -162,3 +162,130 @@ def build_photo_video_ffmpeg_command(
         output_path,
     ])
     return command
+
+
+BIBLE_XFADE_TRANSITIONS = (
+    "fade", "dissolve", "smoothleft", "smoothright", "smoothup", "smoothdown",
+)
+
+
+def build_bible_photo_video_ffmpeg_command(
+    image_paths: Sequence[str],
+    output_path: str,
+    voiceover_path: str,
+    background_music_path: str,
+    *,
+    duration_seconds: float,
+    subtitle_path: str | os.PathLike[str],
+    transition_picker: Callable[[Sequence[str]], str] | None = None,
+    transition_seconds: float = 2.0,
+    music_volume: float = 0.10,
+    voice_volume: float = 1.0,
+    width: int = 3840,
+    height: int = 2160,
+    fps: int = 24,
+) -> list[str]:
+    """Build a calm long-form slideshow with narration, ducked music and captions."""
+    if not image_paths:
+        raise ValueError("At least one image is required for a Bible video.")
+    duration_seconds = float(duration_seconds)
+    transition_seconds = float(transition_seconds)
+    music_volume = float(music_volume)
+    voice_volume = float(voice_volume)
+    if not math.isfinite(duration_seconds) or duration_seconds <= 0:
+        raise ValueError("Voiceover duration must be greater than zero.")
+    if not math.isfinite(transition_seconds) or transition_seconds <= 0:
+        raise ValueError("Transition duration must be greater than zero.")
+    if not 0.0 <= music_volume <= 1.0 or not 0.1 <= voice_volume <= 2.0:
+        raise ValueError("Audio levels are outside the supported range.")
+    if width < 2 or height < 2 or not 1 <= fps <= 60:
+        raise ValueError("Invalid output dimensions or frame rate.")
+
+    transition_seconds = min(
+        transition_seconds,
+        duration_seconds / max(2 * (len(image_paths) - 1), 1),
+    ) if len(image_paths) > 1 else 0.0
+    seconds_per_photo = (
+        duration_seconds + transition_seconds * (len(image_paths) - 1)
+    ) / len(image_paths)
+    if len(image_paths) > 1 and transition_seconds >= seconds_per_photo:
+        raise ValueError("The narration is too short for the selected album and transitions.")
+
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    for image_path in image_paths:
+        command.extend([
+            "-loop", "1", "-framerate", str(fps),
+            "-t", f"{seconds_per_photo:.6f}", "-i", str(image_path),
+        ])
+    command.extend(["-i", str(voiceover_path), "-stream_loop", "-1", "-i", str(background_music_path)])
+
+    total_frames = max(1, round(seconds_per_photo * fps))
+    filters: list[str] = []
+    for index in range(len(image_paths)):
+        motion = index % 4
+        progress = f"min(on/{total_frames},1)"
+        x_expr = (
+            f"(iw-iw/zoom)*{progress}" if motion == 0 else
+            f"(iw-iw/zoom)*(1-{progress})" if motion == 1 else
+            "iw/2-(iw/zoom/2)"
+        )
+        y_expr = (
+            f"(ih-ih/zoom)*{progress}" if motion == 2 else
+            f"(ih-ih/zoom)*(1-{progress})" if motion == 3 else
+            "ih/2-(ih/zoom/2)"
+        )
+        filters.append(
+            f"[{index}:v]scale={int(width * 0.97)}:{int(height * 0.97)}:"
+            f"force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"fps={fps},setsar=1,format=yuv420p,"
+            f"zoompan=z='min(1+0.025*on/{total_frames},1.025)':"
+            f"x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps={fps},"
+            f"setpts=PTS-STARTPTS,fps={fps},settb=AVTB,format=yuv420p[v{index}]"
+        )
+
+    current = "v0"
+    transition_order = list(BIBLE_XFADE_TRANSITIONS)
+    random.Random(len(image_paths) * 3571 + round(duration_seconds)).shuffle(transition_order)
+    for index in range(1, len(image_paths)):
+        transition = (
+            transition_picker(BIBLE_XFADE_TRANSITIONS)
+            if transition_picker is not None
+            else transition_order[(index - 1) % len(transition_order)]
+        )
+        if transition not in BIBLE_XFADE_TRANSITIONS:
+            raise ValueError(f"Unsupported calm transition: {transition}")
+        next_label = f"joined{index}"
+        offset = (seconds_per_photo - transition_seconds) * index
+        filters.append(
+            f"[{current}][v{index}]xfade=transition={transition}:"
+            f"duration={transition_seconds:.6f}:offset={offset:.6f}[{next_label}]"
+        )
+        current = next_label
+
+    subtitle_filter_path = _escape_filter_path(subtitle_path)
+    filters.append(f"[{current}]ass=filename='{subtitle_filter_path}'[captioned]")
+    voice_index = len(image_paths)
+    music_index = voice_index + 1
+    filters.extend([
+        f"[{voice_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        f"acompressor=threshold=0.08:ratio=2.5:attack=15:release=400:makeup=2,"
+        f"volume={voice_volume:.4f},"
+        f"atrim=duration={duration_seconds:.6f}[voiceclean]",
+        "[voiceclean]asplit=2[voicemix][voicesidechain]",
+        f"[{music_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        f"volume={music_volume:.4f},atrim=duration={duration_seconds:.6f}[music]",
+        "[music][voicesidechain]sidechaincompress=threshold=0.025:ratio=8:attack=80:release=1200:makeup=1[ducked]",
+        "[voicemix][ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+        "alimiter=limit=0.95[aout]",
+    ])
+    command.extend([
+        "-filter_complex", ";".join(filters), "-map", "[captioned]", "-map", "[aout]",
+        "-t", f"{duration_seconds:.6f}", "-shortest",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-profile:v", "high",
+        "-pix_fmt", "yuv420p", "-r", str(fps), "-colorspace", "bt709",
+        "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart", output_path,
+    ])
+    return command

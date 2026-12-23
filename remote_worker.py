@@ -24,6 +24,7 @@ from beat_montage import (
 from auto_caption import generate_ass_captions
 from photo_video import (
     SECONDS_PER_PHOTO,
+    build_bible_photo_video_ffmpeg_command,
     build_photo_video_ffmpeg_command,
 )
 from video_enhancer import build_enhance_filter, strip_metadata_flags
@@ -198,6 +199,41 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     # This is the canonical TG_TAG slideshow path. Heroku owns voiceover
     # transcription; tagvideo owns rendering and burns the supplied ASS file.
     all_images = all(Path(str(name)).suffix.lower() in IMAGE_EXTS - {".bmp"} for name in inputs)
+    if options.get("bible_mode"):
+        if not all_images:
+            raise RuntimeError("Bible mode accepts photo albums only.")
+        voiceover_name = files.get("voiceover")
+        background_music_name = files.get("background_music")
+        if not voiceover_name or not background_music_name:
+            raise RuntimeError("Bible mode requires both voiceover and background music.")
+        if not subtitle_path or not Path(subtitle_path).is_file():
+            raise RuntimeError("Bible mode requires burned-in voiceover subtitles.")
+        voiceover_path = job_dir / voiceover_name
+        background_music_path = job_dir / background_music_name
+        if not voiceover_path.is_file() or not background_music_path.is_file():
+            raise RuntimeError("The uploaded voiceover or background music file is missing.")
+        voiceover_duration = probe_media_duration(str(voiceover_path))
+        maximum_duration = max(1.0, float(options.get("max_output_seconds", 1800.0)))
+        if voiceover_duration > maximum_duration:
+            raise RuntimeError(
+                f"Voiceover is longer than the {maximum_duration / 60:.0f}-minute Bible video limit."
+            )
+        run_ffmpeg(build_bible_photo_video_ffmpeg_command(
+            [str(job_dir / str(name)) for name in inputs],
+            str(output),
+            str(voiceover_path),
+            str(background_music_path),
+            duration_seconds=voiceover_duration,
+            subtitle_path=subtitle_path,
+            transition_seconds=float(options.get("transition_seconds", 2.0)),
+            music_volume=float(options.get("music_volume", 0.10)),
+            voice_volume=float(options.get("voice_volume", 1.0)),
+            width=int(options.get("width", 3840)),
+            height=int(options.get("height", 2160)),
+            fps=int(options.get("fps", 24)),
+        ))
+        return output
+
     if options.get("no_beat_cut"):
         if all_images:
             if audio_path and captions_enabled and subtitle_path is None:
