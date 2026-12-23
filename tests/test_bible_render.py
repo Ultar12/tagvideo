@@ -20,10 +20,10 @@ class BibleRenderCommandTests(unittest.TestCase):
             transition_picker=lambda choices: "dissolve",
         )
         graph = command[command.index("-filter_complex") + 1]
-        self.assertIn("zoompan=z='min(1+0.025", graph)
-        self.assertIn("xfade=transition=dissolve", graph)
-        self.assertIn("sidechaincompress=threshold=0.025:ratio=8", graph)
-        self.assertIn("volume=0.1000", graph)
+        self.assertIn("zoompan=z='min(1+0.05*on/432,1.05)'", graph)
+        self.assertIn("xfade=transition=dissolve:duration=2.500000", graph)
+        self.assertIn("sidechaincompress=threshold=0.025:ratio=10", graph)
+        self.assertIn("volume=0.0600", graph)
         self.assertIn("acompressor=threshold=0.08:ratio=2.5", graph)
         self.assertIn("ass=filename='voice.ass'", graph)
         self.assertIn("pad=3840:2160", graph)
@@ -31,6 +31,7 @@ class BibleRenderCommandTests(unittest.TestCase):
         self.assertIn("voice.wav", command)
         self.assertIn("music.wav", command)
         self.assertIn("-stream_loop", command)
+        self.assertGreater(command.count("one.jpg"), 1)
         output_duration_index = command.index("-t", command.index("-filter_complex"))
         self.assertEqual(command[output_duration_index + 1], "900.000000")
         self.assertEqual(set(BIBLE_XFADE_TRANSITIONS), {"fade", "dissolve", "smoothleft", "smoothright", "smoothup", "smoothdown"})

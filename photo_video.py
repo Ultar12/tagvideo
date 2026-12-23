@@ -178,9 +178,10 @@ def build_bible_photo_video_ffmpeg_command(
     duration_seconds: float,
     subtitle_path: str | os.PathLike[str],
     transition_picker: Callable[[Sequence[str]], str] | None = None,
-    transition_seconds: float = 2.0,
-    music_volume: float = 0.10,
+    transition_seconds: float = 2.5,
+    music_volume: float = 0.06,
     voice_volume: float = 1.0,
+    image_interval_seconds: float = 18.0,
     width: int = 3840,
     height: int = 2160,
     fps: int = 24,
@@ -192,27 +193,36 @@ def build_bible_photo_video_ffmpeg_command(
     transition_seconds = float(transition_seconds)
     music_volume = float(music_volume)
     voice_volume = float(voice_volume)
+    image_interval_seconds = float(image_interval_seconds)
     if not math.isfinite(duration_seconds) or duration_seconds <= 0:
         raise ValueError("Voiceover duration must be greater than zero.")
     if not math.isfinite(transition_seconds) or transition_seconds <= 0:
         raise ValueError("Transition duration must be greater than zero.")
+    if not math.isfinite(image_interval_seconds) or image_interval_seconds <= 0:
+        raise ValueError("Image interval must be greater than zero.")
     if not 0.0 <= music_volume <= 1.0 or not 0.1 <= voice_volume <= 2.0:
         raise ValueError("Audio levels are outside the supported range.")
     if width < 2 or height < 2 or not 1 <= fps <= 60:
         raise ValueError("Invalid output dimensions or frame rate.")
 
-    transition_seconds = min(
-        transition_seconds,
-        duration_seconds / max(2 * (len(image_paths) - 1), 1),
-    ) if len(image_paths) > 1 else 0.0
-    seconds_per_photo = (
-        duration_seconds + transition_seconds * (len(image_paths) - 1)
-    ) / len(image_paths)
-    if len(image_paths) > 1 and transition_seconds >= seconds_per_photo:
-        raise ValueError("The narration is too short for the selected album and transitions.")
+    if len(image_paths) < 2:
+        raise ValueError("At least two images are required for Bible crossfades.")
+    transition_seconds = min(transition_seconds, duration_seconds * 0.4)
+    segment_count = max(
+        len(image_paths),
+        math.ceil(max(duration_seconds - transition_seconds, 0.01) / image_interval_seconds),
+    )
+    image_step_seconds = (duration_seconds - transition_seconds) / segment_count
+    if duration_seconds >= 30 and image_step_seconds < 15.0:
+        raise ValueError(
+            "There are too many images for this narration at the requested 15–20 second pace. "
+            "Use fewer images or a longer voiceover."
+        )
+    seconds_per_photo = image_step_seconds + transition_seconds
+    render_image_paths = [image_paths[index % len(image_paths)] for index in range(segment_count)]
 
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
-    for image_path in image_paths:
+    for image_path in render_image_paths:
         command.extend([
             "-loop", "1", "-framerate", str(fps),
             "-t", f"{seconds_per_photo:.6f}", "-i", str(image_path),
@@ -220,8 +230,9 @@ def build_bible_photo_video_ffmpeg_command(
     command.extend(["-i", str(voiceover_path), "-stream_loop", "-1", "-i", str(background_music_path)])
 
     total_frames = max(1, round(seconds_per_photo * fps))
+    zoom_frames = max(1, round(min(18.0, seconds_per_photo) * fps))
     filters: list[str] = []
-    for index in range(len(image_paths)):
+    for index in range(len(render_image_paths)):
         motion = index % 4
         progress = f"min(on/{total_frames},1)"
         x_expr = (
@@ -239,7 +250,7 @@ def build_bible_photo_video_ffmpeg_command(
             f"force_original_aspect_ratio=decrease:flags=lanczos,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
             f"fps={fps},setsar=1,format=yuv420p,"
-            f"zoompan=z='min(1+0.025*on/{total_frames},1.025)':"
+            f"zoompan=z='min(1+0.05*on/{zoom_frames},1.05)':"
             f"x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps={fps},"
             f"setpts=PTS-STARTPTS,fps={fps},settb=AVTB,format=yuv420p[v{index}]"
         )
@@ -247,7 +258,7 @@ def build_bible_photo_video_ffmpeg_command(
     current = "v0"
     transition_order = list(BIBLE_XFADE_TRANSITIONS)
     random.Random(len(image_paths) * 3571 + round(duration_seconds)).shuffle(transition_order)
-    for index in range(1, len(image_paths)):
+    for index in range(1, len(render_image_paths)):
         transition = (
             transition_picker(BIBLE_XFADE_TRANSITIONS)
             if transition_picker is not None
@@ -275,7 +286,7 @@ def build_bible_photo_video_ffmpeg_command(
         "[voiceclean]asplit=2[voicemix][voicesidechain]",
         f"[{music_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"volume={music_volume:.4f},atrim=duration={duration_seconds:.6f}[music]",
-        "[music][voicesidechain]sidechaincompress=threshold=0.025:ratio=8:attack=80:release=1200:makeup=1[ducked]",
+        "[music][voicesidechain]sidechaincompress=threshold=0.025:ratio=10:attack=80:release=1200:makeup=1[ducked]",
         "[voicemix][ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
         "alimiter=limit=0.95[aout]",
     ])
