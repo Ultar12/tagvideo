@@ -20,6 +20,9 @@ class NoBeatRenderTests(unittest.TestCase):
         self.assertIn("-map 1:a:0", joined)
         self.assertIn("-shortest", command)
         self.assertIn("1440:2560", joined)
+        self.assertIn("force_original_aspect_ratio=decrease", joined)
+        self.assertIn("pad=1440:2560", joined)
+        self.assertNotIn("crop=", joined)
         self.assertIn("-profile:v main", joined)
         self.assertIn("-ac 2", joined)
         self.assertNotIn("atrim", joined)
@@ -85,6 +88,9 @@ class NoBeatRenderTests(unittest.TestCase):
             self.assertEqual(command.count("21.125000"), 2)
             self.assertIn("2:a:0", command)
             self.assertIn("1440:2560", joined)
+            self.assertIn("force_original_aspect_ratio=decrease", joined)
+            self.assertIn("pad=1440:2560", joined)
+            self.assertNotIn("crop=", joined)
             self.assertIn("-profile:v main", joined)
             self.assertIn("-ac 2", joined)
             self.assertIn("-shortest", command)
@@ -100,6 +106,8 @@ class NoBeatRenderTests(unittest.TestCase):
         self.assertNotIn("xfade", joined)
         self.assertNotIn("-stream_loop", command)
         self.assertIn("1440:2560", joined)
+        self.assertIn("pad=1440:2560", joined)
+        self.assertNotIn("crop=", joined)
         self.assertIn("-profile:v main", joined)
 
     def test_continuous_video_source_audio_is_preserved_without_music(self):

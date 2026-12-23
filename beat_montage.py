@@ -297,8 +297,8 @@ def _render_beat_segment(
             "soft": "unsharp=5:5:0.12:5:5:0",
         }.get(effect, "null")
         vf = (
-            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},"
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
             f"{tint}{effect_filter},"
             f"zoompan=z='1+0.30*sin(PI*on/{max(1, frame_count - 1)})':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={fps}"
@@ -333,7 +333,8 @@ def _render_beat_segment(
         )
         vf = (
             f"setpts=(PTS-STARTPTS)/{clip_speed:.6f},"
-            f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
             f"scale=w='trunc({width}*({zoom})/2)*2':h='trunc({height}*({zoom})/2)*2':eval=frame,"
             f"crop=w={width}:h={height}:x='{shake_x}':y='{shake_y}',"
             f"{tint}{dip},setsar=1,fps={fps},settb=AVTB,format=yuv420p"

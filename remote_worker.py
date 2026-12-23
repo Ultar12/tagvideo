@@ -54,8 +54,8 @@ def build_continuous_video_command(
     if audio_path:
         command.extend(["-stream_loop", "-1", "-i", audio_path])
     video_filter = (
-        f"scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase:flags=lanczos,"
-        f"crop={int(width)}:{int(height)},setsar=1,format=yuv420p"
+        f"scale={int(width)}:{int(height)}:force_original_aspect_ratio=decrease:flags=lanczos,"
+        f"pad={int(width)}:{int(height)}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p"
     )
     if subtitle_path:
         escaped = str(subtitle_path).replace("\\", "\\\\")
@@ -131,8 +131,9 @@ def build_static_photo_audio_command(
     filters = []
     for index in range(len(image_paths)):
         filters.append(
-            f"[{index}:v]scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase:flags=lanczos,"
-            f"crop={int(width)}:{int(height)},setsar=1,fps={int(fps)},format=yuv420p,setpts=PTS-STARTPTS[v{index}]"
+            f"[{index}:v]scale={int(width)}:{int(height)}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={int(width)}:{int(height)}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"setsar=1,fps={int(fps)},format=yuv420p,setpts=PTS-STARTPTS[v{index}]"
         )
     if len(image_paths) == 1:
         video_label = "v0"
