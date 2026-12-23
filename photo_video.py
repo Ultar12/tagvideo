@@ -292,9 +292,12 @@ def build_bible_photo_video_ffmpeg_command(
         "alimiter=limit=0.95[aout]",
     ])
     command.extend([
+        # Limit parallel filter work because every 4K still is present in the
+        # xfade graph at once; this avoids remote-worker OOM kills on albums.
+        "-filter_complex_threads", "1",
         "-filter_complex", ";".join(filters), "-map", "[captioned]", "-map", "[aout]",
         "-t", f"{duration_seconds:.6f}", "-shortest",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-profile:v", "high",
+        "-c:v", "libx264", "-threads", "2", "-preset", "medium", "-crf", "20", "-profile:v", "high",
         "-pix_fmt", "yuv420p", "-r", str(fps), "-colorspace", "bt709",
         "-color_primaries", "bt709", "-color_trc", "bt709",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",

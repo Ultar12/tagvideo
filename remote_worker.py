@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -35,7 +36,13 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 def run_ffmpeg(args: list[str]) -> None:
     process = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if process.returncode:
-        raise RuntimeError(process.stderr[-2000:])
+        detail = process.stderr.strip()
+        if not detail:
+            detail = (
+                f"FFmpeg exited with status {process.returncode} without diagnostics. "
+                "The remote worker may have reached its memory or process limit."
+            )
+        raise RuntimeError(f"{detail}\nCommand: {shlex.join(args)}")
 
 
 def build_continuous_video_command(
