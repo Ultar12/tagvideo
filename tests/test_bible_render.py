@@ -47,6 +47,20 @@ class BibleRenderCommandTests(unittest.TestCase):
                 subtitle_path="c.ass", music_volume=1.5,
             )
 
+    def test_keeps_all_images_for_short_narration(self):
+        image_paths = [f"image-{index}.jpg" for index in range(12)]
+        command = build_bible_photo_video_ffmpeg_command(
+            image_paths,
+            "out.mp4",
+            "voice.wav",
+            "music.wav",
+            duration_seconds=30,
+            subtitle_path="c.ass",
+        )
+        # All supplied images remain in the command; the renderer adapts the
+        # crossfade duration instead of dropping images.
+        self.assertEqual(sum(path in command for path in image_paths), len(image_paths))
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is required")
 class BibleRenderFFmpegTests(unittest.TestCase):

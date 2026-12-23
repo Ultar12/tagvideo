@@ -208,16 +208,17 @@ def build_bible_photo_video_ffmpeg_command(
     if len(image_paths) < 2:
         raise ValueError("At least two images are required for Bible crossfades.")
     transition_seconds = min(transition_seconds, duration_seconds * 0.4)
+    available_duration = max(duration_seconds - transition_seconds, 0.01)
     segment_count = max(
         len(image_paths),
-        math.ceil(max(duration_seconds - transition_seconds, 0.01) / image_interval_seconds),
+        math.ceil(available_duration / image_interval_seconds),
     )
+    # Keep every supplied image. When a short narration contains many images,
+    # reduce the crossfade duration so each image still gets a valid segment
+    # instead of dropping images or failing the render.
+    image_step_budget = duration_seconds / (segment_count + 1)
+    transition_seconds = min(transition_seconds, max(image_step_budget * 0.45, 0.01))
     image_step_seconds = (duration_seconds - transition_seconds) / segment_count
-    if duration_seconds >= 30 and image_step_seconds < 15.0:
-        raise ValueError(
-            "There are too many images for this narration at the requested 15–20 second pace. "
-            "Use fewer images or a longer voiceover."
-        )
     seconds_per_photo = image_step_seconds + transition_seconds
     render_image_paths = [image_paths[index % len(image_paths)] for index in range(segment_count)]
 
