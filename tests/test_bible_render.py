@@ -13,7 +13,7 @@ from remote_worker import load_visual_plan, render_job
 
 
 class BibleRenderCommandTests(unittest.TestCase):
-    def test_visual_plan_holds_each_visual_for_five_seconds(self):
+    def test_visual_plan_holds_short_visuals_for_random_five_to_seven_seconds(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-visual-plan-") as temp_dir:
             root = Path(temp_dir)
             for name in ("one.jpg", "two.jpg", "three.jpg"):
@@ -28,7 +28,8 @@ class BibleRenderCommandTests(unittest.TestCase):
             segments = load_visual_plan(
                 root, plan_path.name, [str(root / name) for name in ("one.jpg", "two.jpg", "three.jpg")], 12,
             )
-            self.assertEqual([round(item[2], 2) for item in segments], [5.0, 7.0])
+            self.assertGreaterEqual(segments[0][2], 5.0)
+            self.assertLessEqual(segments[0][2], 7.0)
             self.assertAlmostEqual(sum(item[2] for item in segments), 12.0)
 
     def test_command_has_slow_motion_calm_transitions_and_ducked_mix(self):

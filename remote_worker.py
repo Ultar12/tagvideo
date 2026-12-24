@@ -37,6 +37,7 @@ from visual_matcher import build_visual_plan
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 MIN_BIBLE_VISUAL_SECONDS = 5.0
+MAX_BIBLE_VISUAL_HOLD_SECONDS = 7.0
 
 
 def report_progress(percent: int, message: str) -> None:
@@ -152,11 +153,11 @@ def probe_media_duration(media_path: str) -> float:
 def load_visual_plan(job_dir: Path, plan_name: str, media_paths: list[str], duration: float) -> list[tuple[str, float, float, bool]]:
     """Convert TG_TAG's matched timeline into renderer segments safely.
 
-    The narration cue timeline remains untouched, but visual changes are
-    rate-limited to a five-second minimum. A short matched cue therefore keeps
-    its selected image until the next valid visual boundary instead of causing
-    a rapid slideshow. Subtitles and the voiceover still use their original
-    timestamps.
+    The narration cue timeline remains untouched, but short visual changes are
+    rate-limited to a deterministic random hold between five and seven
+    seconds. A short matched cue therefore keeps its selected image until the
+    next valid visual boundary instead of causing a rapid slideshow. Subtitles
+    and the voiceover still use their original timestamps.
     """
     plan_path = job_dir / plan_name
     if not plan_path.is_file():
@@ -188,19 +189,21 @@ def load_visual_plan(job_dir: Path, plan_name: str, media_paths: list[str], dura
     if not planned:
         raise RuntimeError("The visual matching plan did not contain usable visuals.")
 
-    # Extend each selected visual to at least five seconds, consuming any
-    # short neighboring cue ranges that fall inside that hold. This changes
-    # only the visual-change schedule; the voiceover and ASS subtitle timings
-    # continue to use the original narration timeline.
+    # Extend each short selected visual to a deterministic random duration in
+    # the 5–7 second range, consuming any neighboring cue ranges that fall
+    # inside that hold. This changes only the visual-change schedule; the
+    # voiceover and ASS subtitle timings continue to use the original timeline.
     segments: list[tuple[str, float, float, bool]] = []
     cursor = 0.0
     index = 0
+    hold_rng = random.Random(len(planned) * 7919 + round(duration * 100))
     while index < len(planned) and cursor < duration - 0.05:
         path, start, end, is_video = planned[index]
         start = max(cursor, start)
         if start >= duration - 0.05:
             break
-        hold_end = min(duration, max(end, start + MIN_BIBLE_VISUAL_SECONDS))
+        target_hold = hold_rng.uniform(MIN_BIBLE_VISUAL_SECONDS, MAX_BIBLE_VISUAL_HOLD_SECONDS)
+        hold_end = min(duration, max(end, start + target_hold))
         segments.append((path, 0.0, hold_end - start, is_video))
         cursor = hold_end
         index += 1
