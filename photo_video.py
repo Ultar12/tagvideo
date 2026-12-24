@@ -216,7 +216,7 @@ def render_bible_video_chunked(
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
                     f"crop={width}:{height},fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
                 ),
-                "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "0",
+                "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0",
                 "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
             ]
         else:
@@ -230,7 +230,7 @@ def render_bible_video_chunked(
                     f"s={width}x{height}:fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
                 ),
                 "-frames:v", str(max(1, round(length * fps))),
-                "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "0",
+                "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0",
                 "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
             ]
         run(command)
@@ -253,7 +253,7 @@ def render_bible_video_chunked(
                 f"offset={max(0.0, accumulated_duration - transition_duration):.3f},"
                 f"fps={fps},settb=AVTB,format=yuv420p[v]"
             ),
-            "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "0",
+            "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0",
             "-pix_fmt", "yuv420p", "-r", str(fps), str(joined),
         ])
         silent = joined
@@ -275,7 +275,7 @@ def render_bible_video_chunked(
         "-i", str(silent), "-i", voiceover_path, "-stream_loop", "-1", "-i", background_music_path,
         "-filter_complex", f"[0:v]tpad=stop_mode=clone:stop_duration={music_tail_seconds:.6f},ass=filename='{escaped_subtitle}'[vout];{audio_graph}",
         "-map", "[vout]", "-map", "[aout]", "-t", f"{total:.6f}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "0", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0", "-pix_fmt", "yuv420p",
         "-r", str(fps), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", output_path,
     ])
