@@ -178,8 +178,8 @@ def build_bible_photo_video_ffmpeg_command(
     duration_seconds: float,
     subtitle_path: str | os.PathLike[str],
     transition_picker: Callable[[Sequence[str]], str] | None = None,
-    transition_seconds: float = 2.5,
-    music_volume: float = 0.06,
+    transition_seconds: float = 3.5,
+    music_volume: float = 0.12,
     voice_volume: float = 1.0,
     image_interval_seconds: float = 18.0,
     width: int = 3840,
@@ -251,7 +251,7 @@ def build_bible_photo_video_ffmpeg_command(
             f"force_original_aspect_ratio=decrease:flags=lanczos,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
             f"fps={fps},setsar=1,format=yuv420p,"
-            f"zoompan=z='min(1+0.05*on/{zoom_frames},1.05)':"
+            f"zoompan=z='min(1+0.025*on/{zoom_frames},1.025)':"
             f"x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps={fps},"
             f"setpts=PTS-STARTPTS,fps={fps},settb=AVTB,format=yuv420p[v{index}]"
         )
