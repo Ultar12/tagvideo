@@ -9,10 +9,28 @@ from photo_video import (
     build_bible_photo_video_ffmpeg_command,
     build_bible_video_montage_ffmpeg_command,
 )
-from remote_worker import render_job
+from remote_worker import load_visual_plan, render_job
 
 
 class BibleRenderCommandTests(unittest.TestCase):
+    def test_visual_plan_holds_each_visual_for_five_seconds(self):
+        with tempfile.TemporaryDirectory(prefix="tagvideo-visual-plan-") as temp_dir:
+            root = Path(temp_dir)
+            for name in ("one.jpg", "two.jpg", "three.jpg"):
+                (root / name).touch()
+            plan_path = root / "plan.json"
+            plan_path.write_text(
+                '[{"media":"one.jpg","start":0,"end":2},'
+                '{"media":"two.jpg","start":2,"end":4},'
+                '{"media":"three.jpg","start":4,"end":12}]',
+                encoding="utf-8",
+            )
+            segments = load_visual_plan(
+                root, plan_path.name, [str(root / name) for name in ("one.jpg", "two.jpg", "three.jpg")], 12,
+            )
+            self.assertEqual([round(item[2], 2) for item in segments], [5.0, 7.0])
+            self.assertAlmostEqual(sum(item[2] for item in segments), 12.0)
+
     def test_command_has_slow_motion_calm_transitions_and_ducked_mix(self):
         command = build_bible_photo_video_ffmpeg_command(
             ["one.jpg", "two.jpg", "three.jpg"],

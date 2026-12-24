@@ -36,6 +36,7 @@ from video_enhancer import build_enhance_filter, strip_metadata_flags
 from visual_matcher import build_visual_plan
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+MIN_BIBLE_VISUAL_SECONDS = 5.0
 
 
 def report_progress(percent: int, message: str) -> None:
@@ -149,7 +150,14 @@ def probe_media_duration(media_path: str) -> float:
 
 
 def load_visual_plan(job_dir: Path, plan_name: str, media_paths: list[str], duration: float) -> list[tuple[str, float, float, bool]]:
-    """Convert TG_TAG's matched timeline into renderer segments safely."""
+    """Convert TG_TAG's matched timeline into renderer segments safely.
+
+    The narration cue timeline remains untouched, but visual changes are
+    rate-limited to a five-second minimum. A short matched cue therefore keeps
+    its selected image until the next valid visual boundary instead of causing
+    a rapid slideshow. Subtitles and the voiceover still use their original
+    timestamps.
+    """
     plan_path = job_dir / plan_name
     if not plan_path.is_file():
         return []
@@ -160,7 +168,7 @@ def load_visual_plan(job_dir: Path, plan_name: str, media_paths: list[str], dura
     if not isinstance(entries, list):
         raise RuntimeError("The visual matching plan must contain a list.")
     by_name = {Path(path).name: path for path in media_paths}
-    segments: list[tuple[str, float, float, bool]] = []
+    planned: list[tuple[str, float, float, bool]] = []
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -176,9 +184,31 @@ def load_visual_plan(job_dir: Path, plan_name: str, media_paths: list[str], dura
         if length <= 0.05:
             continue
         is_video = Path(path).suffix.lower() not in IMAGE_EXTS
-        segments.append((path, 0.0, length, is_video))
-    if not segments:
+        planned.append((path, start, end, is_video))
+    if not planned:
         raise RuntimeError("The visual matching plan did not contain usable visuals.")
+
+    # Extend each selected visual to at least five seconds, consuming any
+    # short neighboring cue ranges that fall inside that hold. This changes
+    # only the visual-change schedule; the voiceover and ASS subtitle timings
+    # continue to use the original narration timeline.
+    segments: list[tuple[str, float, float, bool]] = []
+    cursor = 0.0
+    index = 0
+    while index < len(planned) and cursor < duration - 0.05:
+        path, start, end, is_video = planned[index]
+        start = max(cursor, start)
+        if start >= duration - 0.05:
+            break
+        hold_end = min(duration, max(end, start + MIN_BIBLE_VISUAL_SECONDS))
+        segments.append((path, 0.0, hold_end - start, is_video))
+        cursor = hold_end
+        index += 1
+        while index < len(planned) and planned[index][2] <= cursor + 0.05:
+            index += 1
+    if segments and cursor < duration - 0.05:
+        path, _, _, is_video = planned[-1]
+        segments.append((path, 0.0, duration - cursor, is_video))
     return segments
 
 
