@@ -10,3 +10,6 @@ av==13.1.0
 Pillow
 
 numpy
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.8.0+cpu
+sentence-transformers>=3.0,<6

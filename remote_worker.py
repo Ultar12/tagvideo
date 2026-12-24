@@ -33,6 +33,7 @@ from photo_video import (
     render_bible_video_chunked,
 )
 from video_enhancer import build_enhance_filter, strip_metadata_flags
+from visual_matcher import build_visual_plan
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
@@ -303,6 +304,24 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         }
         segments: list[tuple[str, float, float, bool]] = []
         visual_plan_name = files.get("visual_plan")
+        visual_cues_name = files.get("visual_cues")
+        if not visual_plan_name and visual_cues_name:
+            cues_path = job_dir / visual_cues_name
+            try:
+                cues = json.loads(cues_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"The narration cue file could not be read: {exc}") from exc
+            image_paths = [path for path in media_paths if Path(path).suffix.lower() in IMAGE_EXTS]
+            if image_paths:
+                generated_plan = build_visual_plan(
+                    image_paths,
+                    cues,
+                    duration_seconds=voiceover_duration,
+                    seed=len(image_paths) * 7919 + round(voiceover_duration * 100),
+                )
+                generated_plan_path = job_dir / "generated_visual_plan.json"
+                generated_plan_path.write_text(json.dumps(generated_plan, ensure_ascii=False), encoding="utf-8")
+                visual_plan_name = generated_plan_path.name
         if visual_plan_name:
             segments = load_visual_plan(job_dir, visual_plan_name, media_paths, voiceover_duration)
         if not segments:
