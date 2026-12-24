@@ -253,32 +253,49 @@ def render_bible_video_chunked(
         if progress_callback:
             progress_callback(round((index + 1) / total_segments * 55), "Rendering visual segments")
 
-    # Crossfade only two already-rendered clips at a time. This restores real
-    # transitions without recreating the old all-input xfade memory spike.
-    silent = rendered[0]
-    accumulated_duration = rendered_lengths[0]
-    for index in range(1, len(rendered)):
-        transition_duration = min(5.0, accumulated_duration / 2, rendered_lengths[index] / 2)
-        transition = BIBLE_XFADE_TRANSITIONS[(index - 1) % len(BIBLE_XFADE_TRANSITIONS)]
-        joined = work / f"bible_joined_{index:04d}.mp4"
-        run([
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-            "-i", str(silent), "-i", str(rendered[index]),
-            "-filter_complex", (
-                f"[0:v][1:v]xfade=transition={transition}:duration={transition_duration:.3f}:"
-                f"offset={max(0.0, accumulated_duration - transition_duration):.3f},"
-                f"fps={fps},settb=AVTB,format=yuv420p[v]"
-            ),
-            "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0",
-            "-pix_fmt", "yuv420p", "-r", str(fps), str(joined),
-        ])
-        old_silent = silent
-        silent = joined
-        accumulated_duration += rendered_lengths[index] - transition_duration
-        old_silent.unlink(missing_ok=True)
-        rendered[index].unlink(missing_ok=True)
-        if progress_callback:
-            progress_callback(55 + round(index / max(1, len(rendered) - 1) * 20), "Joining visual segments")
+    # Merge adjacent clips as a balanced tree. The old left-fold joined the
+    # accumulated movie with one new clip at every step, re-encoding the full
+    # movie repeatedly (quadratic work). A balanced tree keeps each frame in
+    # only O(log N) encodes while preserving a crossfade at every boundary.
+    current = list(zip(rendered, rendered_lengths))
+    completed_merges = 0
+    round_index = 0
+    while len(current) > 1:
+        next_round: list[tuple[Path, float]] = []
+        for pair_index in range(0, len(current), 2):
+            if pair_index + 1 >= len(current):
+                next_round.append(current[pair_index])
+                continue
+            first_path, first_duration = current[pair_index]
+            second_path, second_duration = current[pair_index + 1]
+            transition_duration = min(5.0, first_duration / 2, second_duration / 2)
+            transition = BIBLE_XFADE_TRANSITIONS[completed_merges % len(BIBLE_XFADE_TRANSITIONS)]
+            joined = work / f"bible_joined_r{round_index:02d}_{pair_index // 2:04d}.mp4"
+            run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-i", str(first_path), "-i", str(second_path),
+                "-filter_complex", (
+                    f"[0:v][1:v]xfade=transition={transition}:duration={transition_duration:.3f}:"
+                    f"offset={max(0.0, first_duration - transition_duration):.3f},"
+                    f"fps={fps},settb=AVTB,format=yuv420p[v]"
+                ),
+                "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0",
+                "-pix_fmt", "yuv420p", "-r", str(fps), str(joined),
+            ])
+            first_path.unlink(missing_ok=True)
+            second_path.unlink(missing_ok=True)
+            merged_duration = first_duration + second_duration - transition_duration
+            next_round.append((joined, merged_duration))
+            completed_merges += 1
+            if progress_callback:
+                progress_callback(
+                    55 + round(completed_merges / max(1, len(rendered) - 1) * 20),
+                    "Joining visual segments",
+                )
+        current = next_round
+        round_index += 1
+
+    silent, _ = current[0]
 
     escaped_subtitle = _escape_filter_path(subtitle_path)
     total = duration_seconds + music_tail_seconds
