@@ -216,7 +216,7 @@ def render_bible_video_chunked(
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
                     f"crop={width}:{height},fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
                 ),
-                "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+                "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "0",
                 "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
             ]
         else:
@@ -230,7 +230,7 @@ def render_bible_video_chunked(
                     f"s={width}x{height}:fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
                 ),
                 "-frames:v", str(max(1, round(length * fps))),
-                "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+                "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "0",
                 "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
             ]
         run(command)
@@ -253,7 +253,7 @@ def render_bible_video_chunked(
                 f"offset={max(0.0, accumulated_duration - transition_duration):.3f},"
                 f"fps={fps},settb=AVTB,format=yuv420p[v]"
             ),
-            "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+            "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "0",
             "-pix_fmt", "yuv420p", "-r", str(fps), str(joined),
         ])
         silent = joined
@@ -275,7 +275,7 @@ def render_bible_video_chunked(
         "-i", str(silent), "-i", voiceover_path, "-stream_loop", "-1", "-i", background_music_path,
         "-filter_complex", f"[0:v]tpad=stop_mode=clone:stop_duration={music_tail_seconds:.6f},ass=filename='{escaped_subtitle}'[vout];{audio_graph}",
         "-map", "[vout]", "-map", "[aout]", "-t", f"{total:.6f}",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "0", "-pix_fmt", "yuv420p",
         "-r", str(fps), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", output_path,
     ])
@@ -423,7 +423,7 @@ def build_bible_photo_video_ffmpeg_command(
         "-filter_complex_threads", "1",
         "-filter_complex", ";".join(filters), "-map", "[captioned]", "-map", "[aout]",
         "-t", f"{duration_seconds + music_tail_seconds:.6f}",
-        "-c:v", "libx264", "-threads", "2", "-preset", "medium", "-crf", "20", "-profile:v", "high",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "0", "-profile:v", "high",
         "-pix_fmt", "yuv420p", "-r", str(fps), "-colorspace", "bt709",
         "-color_primaries", "bt709", "-color_trc", "bt709",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
@@ -542,7 +542,7 @@ def build_bible_video_montage_ffmpeg_command(
     command.extend([
         "-filter_complex_threads", "1", "-filter_complex", ";".join(filters),
         "-map", "[captioned]", "-map", "[aout]", "-t", f"{duration_seconds + float(music_tail_seconds):.6f}",
-        "-c:v", "libx264", "-threads", "2", "-preset", "medium", "-crf", "20",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "0",
         "-profile:v", "high", "-pix_fmt", "yuv420p", "-r", str(fps),
         "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
