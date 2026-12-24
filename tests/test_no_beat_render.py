@@ -38,6 +38,8 @@ class NoBeatRenderTests(unittest.TestCase):
                 Path(command[-1]).write_bytes(b"rendered continuously")
 
             with patch("remote_worker.run_ffmpeg", side_effect=fake_ffmpeg) as ffmpeg, patch(
+                "remote_worker.probe_media_duration", side_effect=(10.0, 20.0),
+            ) as probe, patch(
                 "remote_worker.build_single_video_beat_edit", side_effect=AssertionError("beat editor called")
             ), patch("remote_worker.build_beat_montage", side_effect=AssertionError("beat montage called")):
                 result = render_job(
@@ -57,7 +59,12 @@ class NoBeatRenderTests(unittest.TestCase):
             command = ffmpeg.call_args.args[0]
             self.assertIn("-map", command)
             self.assertIn("1:a:0", command)
-            self.assertIn("-shortest", command)
+            self.assertIn("setpts=PTS*2.000000000", " ".join(command))
+            self.assertIn("-t", command)
+            self.assertIn("20.000000", command)
+            self.assertNotIn("-shortest", command)
+            self.assertEqual(probe.call_args_list[0].args[0], str(temp / "source.mp4"))
+            self.assertEqual(probe.call_args_list[1].args[0], str(temp / "music.mp3"))
 
     def test_worker_routes_photo_album_to_full_length_static_slideshow(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-no-beat-photos-") as temp_dir:

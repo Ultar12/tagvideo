@@ -52,12 +52,18 @@ def build_continuous_video_command(
     audio_path: str | None = None,
     keep_source_audio: bool = False,
     subtitle_path: str | None = None,
+    video_tempo_factor: float | None = None,
+    target_duration: float | None = None,
     width: int = 1920,
     height: int = 1080,
 ) -> list[str]:
     """Render one source video continuously, without beat analysis or cuts."""
     if audio_path and keep_source_audio:
         raise ValueError("Choose either a supplied soundtrack or the source audio.")
+    if video_tempo_factor is not None and video_tempo_factor <= 0:
+        raise ValueError("Video tempo factor must be greater than zero.")
+    if target_duration is not None and target_duration <= 0:
+        raise ValueError("Target duration must be greater than zero.")
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", video_path]
     if audio_path:
         command.extend(["-stream_loop", "-1", "-i", audio_path])
@@ -70,6 +76,8 @@ def build_continuous_video_command(
         for char in (":", ",", "'", "[", "]"):
             escaped = escaped.replace(char, "\\" + char)
         video_filter += f",ass=filename='{escaped}'"
+    if video_tempo_factor is not None:
+        video_filter += f",setpts=PTS*{float(video_tempo_factor):.9f}"
     command.extend(["-vf", video_filter, "-map", "0:v:0"])
     if audio_path:
         command.extend(["-map", "1:a:0", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2"])
@@ -81,8 +89,13 @@ def build_continuous_video_command(
         command.append("-an")
     command.extend([
         "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-profile:v", "main",
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-shortest", output_path,
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
     ])
+    if target_duration is not None:
+        command.extend(["-t", f"{float(target_duration):.6f}"])
+    else:
+        command.append("-shortest")
+    command.append(output_path)
     return command
 
 
@@ -267,12 +280,20 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             return output
         if len(inputs) != 1:
             raise RuntimeError("No-beat mode supports one video clip or a photo album.")
+        video_tempo_factor = None
+        target_duration = None
+        if audio_path:
+            source_duration = probe_media_duration(str(job_dir / str(inputs[0])))
+            target_duration = probe_media_duration(audio_path)
+            video_tempo_factor = target_duration / source_duration
         run_ffmpeg(build_continuous_video_command(
             str(job_dir / str(inputs[0])),
             str(output),
             audio_path=audio_path,
             keep_source_audio=bool(options.get("keep_source_audio")),
             subtitle_path=subtitle_path,
+            video_tempo_factor=video_tempo_factor,
+            target_duration=target_duration,
             width=int(options.get("width", 1920)),
             height=int(options.get("height", 1080)),
         ))
