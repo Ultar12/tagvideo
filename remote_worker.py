@@ -147,6 +147,40 @@ def probe_media_duration(media_path: str) -> float:
     return duration
 
 
+def load_visual_plan(job_dir: Path, plan_name: str, media_paths: list[str], duration: float) -> list[tuple[str, float, float, bool]]:
+    """Convert TG_TAG's matched timeline into renderer segments safely."""
+    plan_path = job_dir / plan_name
+    if not plan_path.is_file():
+        return []
+    try:
+        entries = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"The visual matching plan could not be read: {exc}") from exc
+    if not isinstance(entries, list):
+        raise RuntimeError("The visual matching plan must contain a list.")
+    by_name = {Path(path).name: path for path in media_paths}
+    segments: list[tuple[str, float, float, bool]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        path = by_name.get(Path(str(entry.get("media", ""))).name)
+        if not path:
+            continue
+        try:
+            start = max(0.0, float(entry.get("start", 0.0)))
+            end = min(float(duration), float(entry.get("end", start)))
+        except (TypeError, ValueError):
+            continue
+        length = end - start
+        if length <= 0.05:
+            continue
+        is_video = Path(path).suffix.lower() not in IMAGE_EXTS
+        segments.append((path, 0.0, length, is_video))
+    if not segments:
+        raise RuntimeError("The visual matching plan did not contain usable visuals.")
+    return segments
+
+
 def build_static_photo_audio_command(
     image_paths: list[str],
     output_path: str,
@@ -268,24 +302,27 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             if Path(path).suffix.lower() not in IMAGE_EXTS - {".bmp"}
         }
         segments: list[tuple[str, float, float, bool]] = []
-        remaining = voiceover_duration
-        # Process one bounded segment at a time. Every video starts at zero and
-        # runs to its actual end; when narration is longer, the ordered visual
-        # collection repeats from its beginning.
-        while remaining > 0.05:
-            progressed = False
-            for path in media_paths:
-                if remaining <= 0.05:
-                    break
-                is_video = path in video_durations
-                length = min(remaining, video_durations[path] if is_video else 15.0)
-                if length <= 0.05:
-                    continue
-                segments.append((path, 0.0, length, is_video))
-                remaining -= length
-                progressed = True
-            if not progressed:
-                raise RuntimeError("Bible visuals have no usable duration.")
+        visual_plan_name = files.get("visual_plan")
+        if visual_plan_name:
+            segments = load_visual_plan(job_dir, visual_plan_name, media_paths, voiceover_duration)
+        if not segments:
+            remaining = voiceover_duration
+            # Legacy fallback: process the ordered collection repeatedly when no
+            # matching plan was supplied (for example, a video-only album).
+            while remaining > 0.05:
+                progressed = False
+                for path in media_paths:
+                    if remaining <= 0.05:
+                        break
+                    is_video = path in video_durations
+                    length = min(remaining, video_durations[path] if is_video else 15.0)
+                    if length <= 0.05:
+                        continue
+                    segments.append((path, 0.0, length, is_video))
+                    remaining -= length
+                    progressed = True
+                if not progressed:
+                    raise RuntimeError("Bible visuals have no usable duration.")
         render_bible_video_chunked(
             segments, str(output), str(voiceover_path), str(background_music_path),
             duration_seconds=voiceover_duration,
