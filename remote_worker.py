@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import shlex
 import shutil
 import subprocess
@@ -26,6 +27,7 @@ from auto_caption import generate_ass_captions
 from photo_video import (
     SECONDS_PER_PHOTO,
     build_bible_photo_video_ffmpeg_command,
+    build_bible_video_montage_ffmpeg_command,
     build_photo_video_ffmpeg_command,
 )
 from video_enhancer import build_enhance_filter, strip_metadata_flags
@@ -227,8 +229,6 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     # transcription; tagvideo owns rendering and burns the supplied ASS file.
     all_images = all(Path(str(name)).suffix.lower() in IMAGE_EXTS - {".bmp"} for name in inputs)
     if options.get("bible_mode"):
-        if not all_images:
-            raise RuntimeError("Bible mode accepts photo albums only.")
         voiceover_name = files.get("voiceover")
         background_music_name = files.get("background_music")
         if not voiceover_name or not background_music_name:
@@ -245,21 +245,51 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             raise RuntimeError(
                 f"Voiceover is longer than the {maximum_duration / 60:.0f}-minute Bible video limit."
             )
-        run_ffmpeg(build_bible_photo_video_ffmpeg_command(
-            [str(job_dir / str(name)) for name in inputs],
-            str(output),
-            str(voiceover_path),
-            str(background_music_path),
-            duration_seconds=voiceover_duration,
-            subtitle_path=subtitle_path,
-            transition_seconds=float(options.get("transition_seconds", 5.0)),
-            music_volume=float(options.get("music_volume", 1.0)),
-            voice_volume=float(options.get("voice_volume", 1.0)),
-            image_interval_seconds=float(options.get("image_interval_seconds", 18.0)),
-            width=int(options.get("width", 3840)),
-            height=int(options.get("height", 2160)),
-            fps=int(options.get("fps", 24)),
-        ))
+        media_paths = [str(job_dir / str(name)) for name in inputs]
+        if all_images:
+            command = build_bible_photo_video_ffmpeg_command(
+                media_paths, str(output), str(voiceover_path), str(background_music_path),
+                duration_seconds=voiceover_duration, subtitle_path=subtitle_path,
+                transition_seconds=float(options.get("transition_seconds", 5.0)),
+                music_volume=float(options.get("music_volume", 1.08)),
+                voice_volume=float(options.get("voice_volume", 1.0)),
+                image_interval_seconds=float(options.get("image_interval_seconds", 18.0)),
+                width=int(options.get("width", 3840)), height=int(options.get("height", 2160)),
+                fps=int(options.get("fps", 24)),
+            )
+        else:
+            rng = random.Random("|".join(media_paths) + f":{voiceover_duration:.3f}")
+            video_durations = {
+                path: probe_media_duration(path)
+                for path in media_paths
+                if Path(path).suffix.lower() not in IMAGE_EXTS - {".bmp"}
+            }
+            segments: list[tuple[str, float, float, bool]] = []
+            remaining = voiceover_duration
+            while remaining > 0.05:
+                path = rng.choice(media_paths)
+                is_video = path in video_durations
+                requested = min(remaining, rng.uniform(4.0, 10.0))
+                if is_video:
+                    source_duration = video_durations[path]
+                    length = min(requested, source_duration)
+                    start = rng.uniform(0.0, max(0.0, source_duration - length))
+                else:
+                    length = requested
+                    start = 0.0
+                if length <= 0.05:
+                    continue
+                segments.append((path, start, length, is_video))
+                remaining -= length
+            command = build_bible_video_montage_ffmpeg_command(
+                segments, str(output), str(voiceover_path), str(background_music_path),
+                duration_seconds=voiceover_duration, subtitle_path=subtitle_path,
+                music_volume=float(options.get("music_volume", 1.08)),
+                voice_volume=float(options.get("voice_volume", 1.0)),
+                width=int(options.get("width", 3840)), height=int(options.get("height", 2160)),
+                fps=int(options.get("fps", 24)),
+            )
+        run_ffmpeg(command)
         return output
 
     if options.get("no_beat_cut"):

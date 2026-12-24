@@ -179,7 +179,7 @@ def build_bible_photo_video_ffmpeg_command(
     subtitle_path: str | os.PathLike[str],
     transition_picker: Callable[[Sequence[str]], str] | None = None,
     transition_seconds: float = 5.0,
-    music_volume: float = 1.0,
+    music_volume: float = 1.08,
     voice_volume: float = 1.0,
     image_interval_seconds: float = 18.0,
     width: int = 3840,
@@ -200,7 +200,7 @@ def build_bible_photo_video_ffmpeg_command(
         raise ValueError("Transition duration must be greater than zero.")
     if not math.isfinite(image_interval_seconds) or image_interval_seconds <= 0:
         raise ValueError("Image interval must be greater than zero.")
-    if not 0.0 <= music_volume <= 1.0 or not 0.1 <= voice_volume <= 2.0:
+    if not 0.0 <= music_volume <= 1.2 or not 0.1 <= voice_volume <= 2.0:
         raise ValueError("Audio levels are outside the supported range.")
     if width < 2 or height < 2 or not 1 <= fps <= 60:
         raise ValueError("Invalid output dimensions or frame rate.")
@@ -286,11 +286,10 @@ def build_bible_photo_video_ffmpeg_command(
         f"acompressor=threshold=0.08:ratio=2.5:attack=15:release=400:makeup=2,"
         f"volume={voice_volume:.4f},"
         f"atrim=duration={duration_seconds:.6f}[voiceclean]",
-        "[voiceclean]asplit=2[voicemix][voicesidechain]",
+        "[voiceclean]anull[voicemix]",
         f"[{music_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"volume={music_volume:.4f},atrim=duration={duration_seconds:.6f}[music]",
-        "[music][voicesidechain]sidechaincompress=threshold=0.025:ratio=10:attack=80:release=1200:makeup=1[ducked]",
-        "[voicemix][ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+        "[voicemix][music]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
         "alimiter=limit=0.95[aout]",
     ])
     command.extend([
@@ -302,6 +301,80 @@ def build_bible_photo_video_ffmpeg_command(
         "-c:v", "libx264", "-threads", "2", "-preset", "medium", "-crf", "20", "-profile:v", "high",
         "-pix_fmt", "yuv420p", "-r", str(fps), "-colorspace", "bt709",
         "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart", output_path,
+    ])
+    return command
+
+
+def build_bible_video_montage_ffmpeg_command(
+    segments: Sequence[tuple[str, float, float, bool]],
+    output_path: str,
+    voiceover_path: str,
+    background_music_path: str,
+    *,
+    duration_seconds: float,
+    subtitle_path: str | os.PathLike[str],
+    music_volume: float = 1.08,
+    voice_volume: float = 1.0,
+    width: int = 3840,
+    height: int = 2160,
+    fps: int = 24,
+) -> list[str]:
+    """Build a Bible montage from randomized video/photo segments.
+
+    Each segment is independently normalized to the 16:9 YouTube canvas. Video
+    segments use ``(path, start, length, True)`` and photo segments use the same
+    tuple with ``False``; portrait sources are padded rather than cropped.
+    """
+    if not segments:
+        raise ValueError("At least one visual segment is required for a Bible video.")
+    duration_seconds = float(duration_seconds)
+    if duration_seconds <= 0 or width < 2 or height < 2 or not 1 <= fps <= 60:
+        raise ValueError("Invalid Bible montage duration or output settings.")
+    if not 0.0 <= float(music_volume) <= 1.2 or not 0.1 <= float(voice_volume) <= 2.0:
+        raise ValueError("Audio levels are outside the supported range.")
+
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    for path, start, length, is_video in segments:
+        if is_video:
+            command.extend(["-ss", f"{max(0.0, float(start)):.6f}", "-t", f"{float(length):.6f}", "-i", path])
+        else:
+            command.extend(["-loop", "1", "-framerate", str(fps), "-t", f"{float(length):.6f}", "-i", path])
+    voice_index = len(segments)
+    music_index = voice_index + 1
+    command.extend(["-i", voiceover_path, "-stream_loop", "-1", "-i", background_music_path])
+
+    filters: list[str] = []
+    labels: list[str] = []
+    for index, (_, _, _, _) in enumerate(segments):
+        label = f"seg{index}"
+        filters.append(
+            f"[{index}:v]scale={int(width * 0.97)}:{int(height * 0.97)}:"
+            f"force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"fps={fps},setsar=1,format=yuv420p,setpts=PTS-STARTPTS[{label}]"
+        )
+        labels.append(f"[{label}]")
+    filters.append("".join(labels) + f"concat=n={len(segments)}:v=1:a=0[montage]")
+    subtitle_filter_path = _escape_filter_path(subtitle_path)
+    filters.append(f"[montage]ass=filename='{subtitle_filter_path}'[captioned]")
+    filters.extend([
+        f"[{voice_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        f"acompressor=threshold=0.08:ratio=2.5:attack=15:release=400:makeup=2,"
+        f"volume={float(voice_volume):.4f},atrim=duration={duration_seconds:.6f}[voiceclean]",
+        "[voiceclean]anull[voicemix]",
+        f"[{music_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        f"volume={float(music_volume):.4f},atrim=duration={duration_seconds:.6f}[music]",
+        "[voicemix][music]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+        "alimiter=limit=0.95[aout]",
+    ])
+    command.extend([
+        "-filter_complex_threads", "1", "-filter_complex", ";".join(filters),
+        "-map", "[captioned]", "-map", "[aout]", "-t", f"{duration_seconds:.6f}",
+        "-c:v", "libx264", "-threads", "2", "-preset", "medium", "-crf", "20",
+        "-profile:v", "high", "-pix_fmt", "yuv420p", "-r", str(fps),
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", output_path,
     ])
