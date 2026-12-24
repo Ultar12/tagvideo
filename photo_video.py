@@ -272,8 +272,11 @@ def render_bible_video_chunked(
             "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0",
             "-pix_fmt", "yuv420p", "-r", str(fps), str(joined),
         ])
+        old_silent = silent
         silent = joined
         accumulated_duration += rendered_lengths[index] - transition_duration
+        old_silent.unlink(missing_ok=True)
+        rendered[index].unlink(missing_ok=True)
         if progress_callback:
             progress_callback(55 + round(index / max(1, len(rendered) - 1) * 20), "Joining visual segments")
 
@@ -299,6 +302,7 @@ def render_bible_video_chunked(
         "-r", str(fps), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", output_path,
     ])
+    silent.unlink(missing_ok=True)
     if progress_callback:
         progress_callback(100, "Render complete")
 

@@ -37,6 +37,34 @@ def job_path(job_id: str) -> Path:
     return ROOT / job_id
 
 
+def cleanup_job_artifacts(directory: Path, keep: set[str]) -> None:
+    """Remove uploaded inputs and render intermediates while retaining status/output."""
+    for child in directory.iterdir():
+        if child.name in keep:
+            continue
+        try:
+            shutil.rmtree(child) if child.is_dir() else child.unlink()
+        except OSError:
+            pass
+
+
+def cleanup_failed_jobs() -> None:
+    """Clear failed jobs left by older workers, including disk-full attempts."""
+    for directory in ROOT.iterdir():
+        if not directory.is_dir():
+            continue
+        status_file = directory / "status.json"
+        try:
+            status = json.loads(status_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if status.get("status") == "failed":
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+cleanup_failed_jobs()
+
+
 def run_job(job_id: str) -> None:
     directory = job_path(job_id)
     spec_path = directory / "job.json"
@@ -58,9 +86,11 @@ def run_job(job_id: str) -> None:
         output_name = Path(result["output"]).name
         if not (directory / output_name).is_file():
             raise RuntimeError("worker reported an output that does not exist")
-        (directory / "status.json").write_text(json.dumps({"status": "complete", "output": output_name}), encoding="utf-8")
+        (directory / "status.json").write_text(json.dumps({"status": "complete", "output": output_name, "progress": 100, "message": "Render complete"}), encoding="utf-8")
+        cleanup_job_artifacts(directory, {"job.json", "status.json", output_name})
     except Exception as exc:
         (directory / "status.json").write_text(json.dumps({"status": "failed", "error": str(exc)[-3000:]}), encoding="utf-8")
+        cleanup_job_artifacts(directory, {"job.json", "status.json"})
 
 
 def status_for(job_id: str) -> dict:
