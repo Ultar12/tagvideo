@@ -25,6 +25,8 @@ class BibleRenderCommandTests(unittest.TestCase):
         self.assertIn("sidechaincompress=threshold=0.025:ratio=10", graph)
         self.assertIn("volume=0.2000", graph)
         self.assertIn("acompressor=threshold=0.08:ratio=2.5", graph)
+        self.assertIn("[50:a:0]aresample=48000", graph)
+        self.assertIn("[51:a:0]aresample=48000", graph)
         self.assertIn("ass=filename='voice.ass'", graph)
         self.assertIn("pad=3840:2160", graph)
         self.assertIn("s=3840x2160:fps=24", graph)

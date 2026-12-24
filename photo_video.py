@@ -277,7 +277,9 @@ def build_bible_photo_video_ffmpeg_command(
 
     subtitle_filter_path = _escape_filter_path(subtitle_path)
     filters.append(f"[{current}]ass=filename='{subtitle_filter_path}'[captioned]")
-    voice_index = len(image_paths)
+    # Audio inputs follow the expanded image list, not the original list.
+    # Long narrations repeat supplied images to fill the full duration.
+    voice_index = len(render_image_paths)
     music_index = voice_index + 1
     filters.extend([
         f"[{voice_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
