@@ -42,7 +42,14 @@ def run_ffmpeg(args: list[str]) -> None:
                 f"FFmpeg exited with status {process.returncode} without diagnostics. "
                 "The remote worker may have reached its memory or process limit."
             )
-        raise RuntimeError(f"{detail}\nCommand: {shlex.join(args)}")
+        # A 4K Bible filter graph can be tens of thousands of characters long.
+        # Including it in the exception causes the API's error-size limit to
+        # discard the useful FFmpeg diagnostic from the beginning.
+        if len(args) > 12:
+            command = shlex.join([*args[:6], "...", *args[-4:]])
+        else:
+            command = shlex.join(args)
+        raise RuntimeError(f"{detail}\nCommand summary: {command}")
 
 
 def build_continuous_video_command(
