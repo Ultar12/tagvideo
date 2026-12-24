@@ -219,7 +219,10 @@ def build_bible_photo_video_ffmpeg_command(
     image_step_budget = duration_seconds / (segment_count + 1)
     transition_seconds = min(transition_seconds, max(image_step_budget * 0.45, 0.01))
     image_step_seconds = (duration_seconds - transition_seconds) / segment_count
-    seconds_per_photo = image_step_seconds + transition_seconds
+    # Never create a visual source shorter than five seconds. The final output
+    # is still bounded by the voiceover duration, while normal-length Bible
+    # narrations show every image for the full minimum hold.
+    seconds_per_photo = max(5.0, image_step_seconds + transition_seconds)
     render_image_paths = [image_paths[index % len(image_paths)] for index in range(segment_count)]
 
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
@@ -257,7 +260,12 @@ def build_bible_photo_video_ffmpeg_command(
         )
 
     current = "v0"
-    transition_order = list(BIBLE_XFADE_TRANSITIONS)
+    # Keep most transitions as gentle fades/dissolves, with occasional
+    # directional movement so the slideshow still has some variation.
+    transition_order = [
+        "fade", "dissolve", "fade", "dissolve", "smoothleft", "fade",
+        "smoothright", "dissolve", "smoothup", "fade", "smoothdown",
+    ]
     random.Random(len(image_paths) * 3571 + round(duration_seconds)).shuffle(transition_order)
     for index in range(1, len(render_image_paths)):
         transition = (
@@ -315,6 +323,7 @@ def build_bible_video_montage_ffmpeg_command(
     *,
     duration_seconds: float,
     subtitle_path: str | os.PathLike[str],
+    transition_seconds: float = 10.0,
     music_volume: float = 1.08,
     voice_volume: float = 1.0,
     width: int = 3840,
@@ -330,8 +339,11 @@ def build_bible_video_montage_ffmpeg_command(
     if not segments:
         raise ValueError("At least one visual segment is required for a Bible video.")
     duration_seconds = float(duration_seconds)
+    transition_seconds = float(transition_seconds)
     if duration_seconds <= 0 or width < 2 or height < 2 or not 1 <= fps <= 60:
         raise ValueError("Invalid Bible montage duration or output settings.")
+    if not math.isfinite(transition_seconds) or transition_seconds <= 0:
+        raise ValueError("Transition duration must be greater than zero.")
     if not 0.0 <= float(music_volume) <= 1.2 or not 0.1 <= float(voice_volume) <= 2.0:
         raise ValueError("Audio levels are outside the supported range.")
 
@@ -346,17 +358,60 @@ def build_bible_video_montage_ffmpeg_command(
     command.extend(["-i", voiceover_path, "-stream_loop", "-1", "-i", background_music_path])
 
     filters: list[str] = []
-    labels: list[str] = []
-    for index, (_, _, _, _) in enumerate(segments):
+    segment_lengths = [max(0.05, float(length)) for _, _, length, _ in segments]
+    for index, (_, _, length, is_video) in enumerate(segments):
         label = f"seg{index}"
-        filters.append(
+        base = (
             f"[{index}:v]scale={int(width * 0.97)}:{int(height * 0.97)}:"
             f"force_original_aspect_ratio=decrease:flags=lanczos,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
-            f"fps={fps},setsar=1,format=yuv420p,setpts=PTS-STARTPTS[{label}]"
+            f"fps={fps},setsar=1,format=yuv420p"
         )
-        labels.append(f"[{label}]")
-    filters.append("".join(labels) + f"concat=n={len(segments)}:v=1:a=0[montage]")
+        if is_video:
+            # Slowly zoom source videos from 100% to 120% while preserving their
+            # motion. The following xfade then transitions to the next visual.
+            zoom_seconds = max(5.0, float(length))
+            video_filter = (
+                f"{base},crop=w='iw/(1+0.20*min(t/{zoom_seconds:.6f},1))':"
+                f"h='ih/(1+0.20*min(t/{zoom_seconds:.6f},1))':"
+                "x='(iw-ow)/2':y='(ih-oh)/2',"
+                f"scale={width}:{height},setpts=PTS-STARTPTS,settb=AVTB"
+            )
+        else:
+            # Restore the slow Ken Burns motion for still Bible visuals.
+            zoom_frames = max(1, round(float(length) * fps))
+            video_filter = (
+                f"{base},zoompan=z='min(1+0.20*on/{zoom_frames},1.20)':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d=1:s={width}x{height}:fps={fps},setpts=PTS-STARTPTS,settb=AVTB"
+            )
+        filters.append(f"{video_filter}[{label}]")
+    # Use long, calm crossfades instead of concat's hard cuts. The duration is
+    # capped per pair so a short final segment remains valid.
+    transition_order = [
+        "fade", "dissolve", "fade", "dissolve", "smoothleft", "fade",
+        "smoothright", "dissolve", "smoothup", "fade", "smoothdown",
+    ]
+    random.Random(len(segments) * 3571 + round(duration_seconds)).shuffle(transition_order)
+    current = "seg0"
+    running_duration = segment_lengths[0]
+    for index in range(1, len(segments)):
+        transition = transition_order[(index - 1) % len(transition_order)]
+        fade_duration = min(
+            transition_seconds,
+            segment_lengths[index - 1] * 0.45,
+            segment_lengths[index] * 0.45,
+        )
+        fade_duration = max(0.05, fade_duration)
+        next_label = f"joined{index}"
+        offset = max(0.0, running_duration - fade_duration)
+        filters.append(
+            f"[{current}][seg{index}]xfade=transition={transition}:"
+            f"duration={fade_duration:.6f}:offset={offset:.6f}[{next_label}]"
+        )
+        current = next_label
+        running_duration = running_duration + segment_lengths[index] - fade_duration
+    filters.append(f"[{current}]setpts=PTS-STARTPTS[montage]")
     subtitle_filter_path = _escape_filter_path(subtitle_path)
     filters.append(f"[montage]ass=filename='{subtitle_filter_path}'[captioned]")
     filters.extend([

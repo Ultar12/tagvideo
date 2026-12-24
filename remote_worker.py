@@ -250,7 +250,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             command = build_bible_photo_video_ffmpeg_command(
                 media_paths, str(output), str(voiceover_path), str(background_music_path),
                 duration_seconds=voiceover_duration, subtitle_path=subtitle_path,
-                transition_seconds=float(options.get("transition_seconds", 5.0)),
+                transition_seconds=float(options.get("transition_seconds", 10.0)),
                 music_volume=float(options.get("music_volume", 1.08)),
                 voice_volume=float(options.get("voice_volume", 1.0)),
                 image_interval_seconds=float(options.get("image_interval_seconds", 18.0)),
@@ -269,7 +269,9 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             while remaining > 0.05:
                 path = rng.choice(media_paths)
                 is_video = path in video_durations
-                requested = min(remaining, rng.uniform(4.0, 10.0))
+                # Long visual holds are important for the Bible style. The
+                # montage function applies a slow crossfade between segments.
+                requested = max(5.0, min(remaining, rng.uniform(10.0, 18.0)))
                 if is_video:
                     source_duration = video_durations[path]
                     length = min(requested, source_duration)
@@ -284,6 +286,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             command = build_bible_video_montage_ffmpeg_command(
                 segments, str(output), str(voiceover_path), str(background_music_path),
                 duration_seconds=voiceover_duration, subtitle_path=subtitle_path,
+                transition_seconds=float(options.get("transition_seconds", 10.0)),
                 music_volume=float(options.get("music_volume", 1.08)),
                 voice_volume=float(options.get("voice_volume", 1.0)),
                 width=int(options.get("width", 3840)), height=int(options.get("height", 2160)),
