@@ -128,9 +128,18 @@ def build_visual_plan(image_paths: Iterable[str], cues: Iterable[Any], *, durati
         elif unused_paths:
             append(start, end, _random_choice(rng, [path for path in paths if path in unused_paths], previous, used), None, False)
         else:
-            # All uploaded images have already appeared. Keep the current
-            # image continuous rather than introducing a repeated image cut.
-            append(start, end, previous or paths[0], None, False)
+            # Only now may an image be reused. Prefer the best semantic match
+            # that is different from the immediately previous image so a
+            # repeat never becomes two identical consecutive visual cuts.
+            ranked_repeats = sorted(
+                (item for item in scores.get(cue["text"], []) if item[0] != previous),
+                key=lambda item: item[1],
+                reverse=True,
+            )
+            if ranked_repeats:
+                append(start, end, ranked_repeats[0][0], ranked_repeats[0][1], True)
+            else:
+                append(start, end, _random_choice(rng, paths, previous, set()), None, False)
         cursor = end
     if cursor < duration:
         append(cursor, duration, _random_choice(rng, paths, previous, used), None, False)

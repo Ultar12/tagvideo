@@ -14,7 +14,7 @@ from visual_matcher import build_visual_plan
 
 
 class BibleRenderCommandTests(unittest.TestCase):
-    def test_visual_matching_does_not_repeat_an_image_cut(self):
+    def test_visual_matching_repeats_only_after_unique_images_are_used(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-visual-match-") as temp_dir:
             root = Path(temp_dir)
             image_paths = []
@@ -28,7 +28,12 @@ class BibleRenderCommandTests(unittest.TestCase):
             ]
             plan = build_visual_plan(image_paths, cues, duration_seconds=12, seed=7)
             media = [entry["media"] for entry in plan]
-            self.assertEqual(len(media), len(set(media)))
+            self.assertGreaterEqual(len(media), 3)
+            self.assertEqual(len(set(media[:3])), 3)
+            for index, item in enumerate(media):
+                if item in media[:index]:
+                    self.assertEqual(set(media[:index]), {Path(path).name for path in image_paths})
+                    break
 
     def test_visual_plan_holds_short_visuals_for_random_five_to_seven_seconds(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-visual-plan-") as temp_dir:
