@@ -260,7 +260,7 @@ def build_bible_photo_video_ffmpeg_command(
             f"fps={fps},setsar=1,format=yuv420p,"
             f"zoompan=z='min(1+0.17*on/{zoom_frames},1.20)':"
             f"x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps={fps},"
-            f"setpts=PTS-STARTPTS,fps={fps},settb=AVTB,format=yuv420p[v{index}]"
+            f"setpts=PTS-STARTPTS,fps={fps},settb=1/{fps},format=yuv420p[v{index}]"
         )
 
     current = "v0"
@@ -372,20 +372,20 @@ def build_bible_video_montage_ffmpeg_command(
         base = (
             f"[{index}:v]scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
             f"crop={width}:{height},"
-            f"fps={fps},setsar=1,format=yuv420p"
+            f"fps={fps},setsar=1,settb=1/{fps},setpts=PTS-STARTPTS,format=yuv420p"
         )
         if is_video:
             # Fill the 16:9 canvas at native scale and crop only excess edges.
             # Do not shrink the source into a padded mini-video or apply a
             # second zoom that hides the beginning and ending of the clip.
-            video_filter = f"{base},setpts=PTS-STARTPTS,settb=AVTB"
+            video_filter = f"{base},settb=1/{fps},setpts=PTS-STARTPTS"
         else:
             # Restore the slow Ken Burns motion for still Bible visuals.
             zoom_frames = max(1, round(float(length) * fps))
             video_filter = (
                 f"{base},zoompan=z='min(1+0.20*on/{zoom_frames},1.20)':"
                 f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-                f"d=1:s={width}x{height}:fps={fps},setpts=PTS-STARTPTS,settb=AVTB"
+                f"d=1:s={width}x{height}:fps={fps},setpts=PTS-STARTPTS,settb=1/{fps}"
             )
         filters.append(f"{video_filter}[{label}]")
     # Use long, calm crossfades instead of concat's hard cuts. The duration is
