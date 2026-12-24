@@ -43,7 +43,15 @@ def run_job(job_id: str) -> None:
     try:
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
         command = ["python", "remote_worker.py", "--spec", f"/app/temp/http_jobs/{job_id}/job.json"]
-        process = subprocess.run(command, capture_output=True, text=True, timeout=int(os.getenv("VIDEO_JOB_TIMEOUT", "3600")))
+        worker_env = os.environ.copy()
+        worker_env["VIDEO_JOB_STATUS_PATH"] = str(directory / "status.json")
+        process = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=int(os.getenv("VIDEO_JOB_TIMEOUT", "3600")),
+            env=worker_env,
+        )
         if process.returncode:
             raise RuntimeError((process.stderr or process.stdout)[-3000:])
         result = json.loads(process.stdout.strip().splitlines()[-1])

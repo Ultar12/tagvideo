@@ -186,6 +186,7 @@ def render_bible_video_chunked(
     width: int = 3840,
     height: int = 2160,
     fps: int = 24,
+    progress_callback: Callable[[int, str], None] | None = None,
 ) -> None:
     """Render Bible visuals in bounded-memory chunks instead of one huge xfade graph."""
     if not segments:
@@ -204,6 +205,7 @@ def render_bible_video_chunked(
 
     rendered: list[Path] = []
     rendered_lengths: list[float] = []
+    total_segments = len(segments)
     for index, (source, start, length, is_video) in enumerate(segments):
         clip = work / f"bible_segment_{index:04d}.mp4"
         length = max(0.05, float(length))
@@ -225,7 +227,7 @@ def render_bible_video_chunked(
                 "-i", source,
                 "-vf", (
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-                    f"crop={width}:{height},zoompan=z='min(zoom+0.0012,1.08)':"
+                    f"crop={width}:{height},zoompan=z='min(1+0.20*on/{max(1, round(length * fps))},1.20)':"
                     f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={max(1, round(length * fps))}:"
                     f"s={width}x{height}:fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
                 ),
@@ -236,13 +238,15 @@ def render_bible_video_chunked(
         run(command)
         rendered.append(clip)
         rendered_lengths.append(length)
+        if progress_callback:
+            progress_callback(round((index + 1) / total_segments * 55), "Rendering visual segments")
 
     # Crossfade only two already-rendered clips at a time. This restores real
     # transitions without recreating the old all-input xfade memory spike.
     silent = rendered[0]
     accumulated_duration = rendered_lengths[0]
     for index in range(1, len(rendered)):
-        transition_duration = min(0.8, accumulated_duration / 2, rendered_lengths[index] / 2)
+        transition_duration = min(5.0, accumulated_duration / 2, rendered_lengths[index] / 2)
         transition = BIBLE_XFADE_TRANSITIONS[(index - 1) % len(BIBLE_XFADE_TRANSITIONS)]
         joined = work / f"bible_joined_{index:04d}.mp4"
         run([
@@ -258,6 +262,8 @@ def render_bible_video_chunked(
         ])
         silent = joined
         accumulated_duration += rendered_lengths[index] - transition_duration
+        if progress_callback:
+            progress_callback(55 + round(index / max(1, len(rendered) - 1) * 20), "Joining visual segments")
 
     escaped_subtitle = _escape_filter_path(subtitle_path)
     total = duration_seconds + music_tail_seconds
@@ -270,6 +276,8 @@ def render_bible_video_chunked(
         "[voice][music]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
         "alimiter=limit=0.95[aout]"
     )
+    if progress_callback:
+        progress_callback(80, "Mixing narration and background music")
     run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-i", str(silent), "-i", voiceover_path, "-stream_loop", "-1", "-i", background_music_path,
@@ -279,6 +287,8 @@ def render_bible_video_chunked(
         "-r", str(fps), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", output_path,
     ])
+    if progress_callback:
+        progress_callback(100, "Render complete")
 
 
 def build_bible_photo_video_ffmpeg_command(

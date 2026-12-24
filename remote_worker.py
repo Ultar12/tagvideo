@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import shlex
 import shutil
@@ -34,6 +35,20 @@ from photo_video import (
 from video_enhancer import build_enhance_filter, strip_metadata_flags
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+
+def report_progress(percent: int, message: str) -> None:
+    """Publish best-effort progress for the HTTP job API."""
+    status_path = os.getenv("VIDEO_JOB_STATUS_PATH")
+    if not status_path:
+        return
+    payload = {"status": "processing", "progress": max(0, min(100, int(percent))), "message": message}
+    temporary = f"{status_path}.tmp"
+    try:
+        Path(temporary).write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(temporary, status_path)
+    except OSError:
+        pass
 
 
 def run_ffmpeg(args: list[str]) -> None:
@@ -282,6 +297,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             width=int(options.get("width", 3840)),
             height=int(options.get("height", 2160)),
             fps=int(options.get("fps", 24)),
+            progress_callback=report_progress,
         )
         return output
 
