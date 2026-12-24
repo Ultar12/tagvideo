@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 import os
 import random
+import subprocess
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
 
 VIDEO_WIDTH = 1920
@@ -167,6 +169,105 @@ def build_photo_video_ffmpeg_command(
 BIBLE_XFADE_TRANSITIONS = (
     "fade", "dissolve", "smoothleft", "smoothright", "smoothup", "smoothdown",
 )
+
+
+def render_bible_video_chunked(
+    segments: Sequence[tuple[str, float, float, bool]],
+    output_path: str,
+    voiceover_path: str,
+    background_music_path: str,
+    *,
+    duration_seconds: float,
+    subtitle_path: str | os.PathLike[str],
+    work_dir: str | os.PathLike[str],
+    music_volume: float = 1.08,
+    voice_volume: float = 1.0,
+    music_tail_seconds: float = 3.0,
+    width: int = 3840,
+    height: int = 2160,
+    fps: int = 24,
+) -> None:
+    """Render Bible visuals in bounded-memory chunks instead of one huge xfade graph."""
+    if not segments:
+        raise ValueError("At least one Bible visual segment is required.")
+    duration_seconds = float(duration_seconds)
+    music_tail_seconds = float(music_tail_seconds)
+    if duration_seconds <= 0 or not 1 <= fps <= 60:
+        raise ValueError("Invalid Bible duration or frame rate.")
+    work = Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+
+    def run(command: list[str]) -> None:
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise RuntimeError((result.stderr or result.stdout)[-3000:] or "FFmpeg failed")
+
+    rendered: list[Path] = []
+    for index, (source, start, length, is_video) in enumerate(segments):
+        clip = work / f"bible_segment_{index:04d}.mp4"
+        length = max(0.05, float(length))
+        if is_video:
+            command = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-ss", f"{max(0.0, float(start)):.6f}", "-t", f"{length:.6f}",
+                "-i", source,
+                "-vf", (
+                    f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+                    f"crop={width}:{height},fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
+                    f"format=yuv420p,fade=t=in:st=0:d={min(0.35, length / 4):.3f},"
+                    f"fade=t=out:st={max(0.0, length - min(0.35, length / 4)):.3f}:d={min(0.35, length / 4):.3f}"
+                ),
+                "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+                "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
+            ]
+        else:
+            command = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-loop", "1", "-t", f"{length:.6f}", "-i", source,
+                "-vf", (
+                    f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+                    f"crop={width}:{height},fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
+                    f"format=yuv420p,zoompan=z='min(1+0.08*on/{max(1, round(length * fps))},1.08)':"
+                    f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={fps},"
+                    f"setpts=PTS-STARTPTS,fps={fps},settb=AVTB,format=yuv420p,"
+                    f"fade=t=in:st=0:d={min(0.35, length / 4):.3f},"
+                    f"fade=t=out:st={max(0.0, length - min(0.35, length / 4)):.3f}:d={min(0.35, length / 4):.3f}"
+                ),
+                "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+                "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
+            ]
+        run(command)
+        rendered.append(clip)
+
+    concat_list = work / "bible_segments.txt"
+    concat_list.write_text("".join(f"file '{path.resolve()}'\n" for path in rendered), encoding="utf-8")
+    silent = work / "bible_silent.mp4"
+    run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-f", "concat", "-safe", "0", "-i", str(concat_list),
+        "-c", "copy", "-movflags", "+faststart", str(silent),
+    ])
+
+    escaped_subtitle = _escape_filter_path(subtitle_path)
+    total = duration_seconds + music_tail_seconds
+    audio_graph = (
+        "[1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        f"volume={voice_volume:.4f},atrim=duration={duration_seconds:.6f}[voice];"
+        "[2:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        f"volume={music_volume:.4f},atrim=duration={total:.6f},"
+        f"afade=t=out:st={duration_seconds:.6f}:d={music_tail_seconds:.6f}[music];"
+        "[voice][music]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
+        "alimiter=limit=0.95[aout]"
+    )
+    run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-i", str(silent), "-i", voiceover_path, "-stream_loop", "-1", "-i", background_music_path,
+        "-filter_complex", f"[0:v]tpad=stop_mode=clone:stop_duration={music_tail_seconds:.6f},ass=filename='{escaped_subtitle}'[vout];{audio_graph}",
+        "-map", "[vout]", "-map", "[aout]", "-t", f"{total:.6f}",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-r", str(fps), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart", output_path,
+    ])
 
 
 def build_bible_photo_video_ffmpeg_command(
