@@ -239,7 +239,7 @@ def render_bible_video_chunked(
                 "-i", source,
                 "-vf", (
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-                    f"crop={width}:{height},zoompan=z='min(1+0.20*on/{max(1, round(length * fps))},1.20)':"
+                    f"crop={width}:{height},zoompan=z='min(1+0.08*on/{max(1, round(length * fps))},1.08)':"
                     f"x='{x_expression}':y='{y_expression}':d={max(1, round(length * fps))}:"
                     f"s={width}x{height}:fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
                 ),
@@ -271,7 +271,11 @@ def render_bible_video_chunked(
                 continue
             first_path, first_duration = current[pair_index]
             second_path, second_duration = current[pair_index + 1]
-            transition_duration = min(5.0, first_duration / 2, second_duration / 2)
+            # The first input is padded before xfade, so the transition can
+            # use the full available visual window instead of being limited
+            # to half of each clip. This gives the calm, slow Bible dissolve
+            # while still starting at the narration boundary.
+            transition_duration = min(5.0, second_duration)
             transition = BIBLE_XFADE_TRANSITIONS[completed_merges % len(BIBLE_XFADE_TRANSITIONS)]
             joined = work / f"bible_joined_r{round_index:02d}_{pair_index // 2:04d}.mp4"
             run([

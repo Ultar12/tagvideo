@@ -101,21 +101,36 @@ def build_visual_plan(image_paths: Iterable[str], cues: Iterable[Any], *, durati
         nonlocal previous
         if end <= start:
             return
-        plan.append({"start": round(start, 4), "end": round(end, 4), "media": Path(path).name, "score": round(float(score), 4) if score is not None else None, "matched": matched})
+        media_name = Path(path).name
+        if plan and plan[-1]["media"] == media_name and abs(float(plan[-1]["end"]) - start) < 0.01:
+            plan[-1]["end"] = round(end, 4)
+            previous = path
+            used.add(path)
+            return
+        plan.append({"start": round(start, 4), "end": round(end, 4), "media": media_name, "score": round(float(score), 4) if score is not None else None, "matched": matched})
         previous, _ = path, used.add(path)
 
     for cue in cue_list:
         start, end = max(cursor, cue["start"]), max(cursor, cue["end"])
         if start > cursor:
             append(cursor, start, _random_choice(rng, paths, previous, used), None, False)
-        ranked = sorted(scores.get(cue["text"], []), key=lambda item: item[1], reverse=True)
+        unused_paths = {path for path in paths if path not in used}
+        ranked = sorted(
+            (item for item in scores.get(cue["text"], []) if item[0] in unused_paths),
+            key=lambda item: item[1],
+            reverse=True,
+        )
         selected = ranked[0] if ranked and ranked[0][1] >= threshold else None
         if selected and selected[0] == previous and len(ranked) > 1 and ranked[1][1] >= selected[1] - 0.05:
             selected = ranked[1]
         if selected:
             append(start, end, selected[0], selected[1], True)
+        elif unused_paths:
+            append(start, end, _random_choice(rng, [path for path in paths if path in unused_paths], previous, used), None, False)
         else:
-            append(start, end, _random_choice(rng, paths, previous, used), None, False)
+            # All uploaded images have already appeared. Keep the current
+            # image continuous rather than introducing a repeated image cut.
+            append(start, end, previous or paths[0], None, False)
         cursor = end
     if cursor < duration:
         append(cursor, duration, _random_choice(rng, paths, previous, used), None, False)

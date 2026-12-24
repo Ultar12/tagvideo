@@ -10,9 +10,26 @@ from photo_video import (
     build_bible_video_montage_ffmpeg_command,
 )
 from remote_worker import load_visual_plan, render_job
+from visual_matcher import build_visual_plan
 
 
 class BibleRenderCommandTests(unittest.TestCase):
+    def test_visual_matching_does_not_repeat_an_image_cut(self):
+        with tempfile.TemporaryDirectory(prefix="tagvideo-visual-match-") as temp_dir:
+            root = Path(temp_dir)
+            image_paths = []
+            for index in range(3):
+                path = root / f"image-{index}.jpg"
+                path.touch()
+                image_paths.append(str(path))
+            cues = [
+                {"start": index * 2, "end": (index + 1) * 2, "text": f"scene {index}"}
+                for index in range(6)
+            ]
+            plan = build_visual_plan(image_paths, cues, duration_seconds=12, seed=7)
+            media = [entry["media"] for entry in plan]
+            self.assertEqual(len(media), len(set(media)))
+
     def test_visual_plan_holds_short_visuals_for_random_five_to_seven_seconds(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-visual-plan-") as temp_dir:
             root = Path(temp_dir)
