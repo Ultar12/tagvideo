@@ -20,7 +20,7 @@ class BibleRenderCommandTests(unittest.TestCase):
             transition_picker=lambda choices: "dissolve",
         )
         graph = command[command.index("-filter_complex") + 1]
-        self.assertIn("zoompan=z='min(1+0.025*on/432,1.025)'", graph)
+        self.assertIn("zoompan=z='min(1+0.20*on/432,1.20)'", graph)
         self.assertIn("xfade=transition=dissolve:duration=3.500000", graph)
         self.assertIn("sidechaincompress=threshold=0.025:ratio=10", graph)
         self.assertIn("volume=0.1200", graph)

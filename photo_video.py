@@ -251,7 +251,7 @@ def build_bible_photo_video_ffmpeg_command(
             f"force_original_aspect_ratio=decrease:flags=lanczos,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
             f"fps={fps},setsar=1,format=yuv420p,"
-            f"zoompan=z='min(1+0.025*on/{zoom_frames},1.025)':"
+            f"zoompan=z='min(1+0.20*on/{zoom_frames},1.20)':"
             f"x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps={fps},"
             f"setpts=PTS-STARTPTS,fps={fps},settb=AVTB,format=yuv420p[v{index}]"
         )
