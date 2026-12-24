@@ -222,13 +222,25 @@ def render_bible_video_chunked(
                 "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
             ]
         else:
+            motion = index % 4
+            progress = f"min(on/{max(1, round(length * fps))},1)"
+            x_expression = (
+                f"(iw-iw/zoom)*{progress}" if motion == 0 else
+                f"(iw-iw/zoom)*(1-{progress})" if motion == 1 else
+                "iw/2-(iw/zoom/2)"
+            )
+            y_expression = (
+                f"(ih-ih/zoom)*{progress}" if motion == 2 else
+                f"(ih-ih/zoom)*(1-{progress})" if motion == 3 else
+                "ih/2-(ih/zoom/2)"
+            )
             command = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                 "-i", source,
                 "-vf", (
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
                     f"crop={width}:{height},zoompan=z='min(1+0.20*on/{max(1, round(length * fps))},1.20)':"
-                    f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={max(1, round(length * fps))}:"
+                    f"x='{x_expression}':y='{y_expression}':d={max(1, round(length * fps))}:"
                     f"s={width}x{height}:fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
                 ),
                 "-frames:v", str(max(1, round(length * fps))),
