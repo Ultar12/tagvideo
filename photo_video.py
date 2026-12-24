@@ -227,9 +227,7 @@ def render_bible_video_chunked(
                 "-vf", (
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
                     f"crop={width}:{height},fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
-                    f"format=yuv420p,zoompan=z='min(1+0.08*on/{max(1, round(length * fps))},1.08)':"
-                    f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={fps},"
-                    f"setpts=PTS-STARTPTS,fps={fps},settb=AVTB,format=yuv420p,"
+                    f"format=yuv420p,"
                     f"fade=t=in:st=0:d={min(0.35, length / 4):.3f},"
                     f"fade=t=out:st={max(0.0, length - min(0.35, length / 4)):.3f}:d={min(0.35, length / 4):.3f}"
                 ),
