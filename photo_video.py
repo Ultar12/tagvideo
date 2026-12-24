@@ -257,6 +257,9 @@ def render_bible_video_chunked(
     # accumulated movie with one new clip at every step, re-encoding the full
     # movie repeatedly (quadratic work). A balanced tree keeps each frame in
     # only O(log N) encodes while preserving a crossfade at every boundary.
+    # The first visual must remain fully visible until its narration cue ends;
+    # the transition starts immediately at that boundary instead of beginning
+    # early and eating into the cue's display time.
     current = list(zip(rendered, rendered_lengths))
     completed_merges = 0
     round_index = 0
@@ -275,8 +278,9 @@ def render_bible_video_chunked(
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                 "-i", str(first_path), "-i", str(second_path),
                 "-filter_complex", (
-                    f"[0:v][1:v]xfade=transition={transition}:duration={transition_duration:.3f}:"
-                    f"offset={max(0.0, first_duration - transition_duration):.3f},"
+                    f"[0:v]tpad=stop_mode=clone:stop_duration={transition_duration:.3f}[first];"
+                    f"[first][1:v]xfade=transition={transition}:duration={transition_duration:.3f}:"
+                    f"offset={first_duration:.3f},"
                     f"fps={fps},settb=AVTB,format=yuv420p[v]"
                 ),
                 "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0",
@@ -284,7 +288,10 @@ def render_bible_video_chunked(
             ])
             first_path.unlink(missing_ok=True)
             second_path.unlink(missing_ok=True)
-            merged_duration = first_duration + second_duration - transition_duration
+            # The transition begins at the exact end of the first timeline
+            # and occupies the start of the second timeline, so no narration
+            # time is removed by the visual join.
+            merged_duration = first_duration + second_duration
             next_round.append((joined, merged_duration))
             completed_merges += 1
             if progress_callback:
