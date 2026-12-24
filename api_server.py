@@ -74,6 +74,11 @@ def run_job(job_id: str) -> None:
         worker_env = os.environ.copy()
         worker_env["VIDEO_JOB_STATUS_PATH"] = str(directory / "status.json")
         job_timeout = int(os.getenv("VIDEO_JOB_TIMEOUT", "0"))
+        # A 4K Bible render can contain many independently encoded visual
+        # segments followed by serial crossfades. Let it run to completion;
+        # the generic timeout remains enabled for other operations.
+        if spec.get("options", {}).get("bible_mode"):
+            job_timeout = 0
         run_options = {
             "capture_output": True,
             "text": True,
