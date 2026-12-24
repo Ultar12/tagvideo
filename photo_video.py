@@ -203,6 +203,7 @@ def render_bible_video_chunked(
             raise RuntimeError((result.stderr or result.stdout)[-3000:] or "FFmpeg failed")
 
     rendered: list[Path] = []
+    rendered_lengths: list[float] = []
     for index, (source, start, length, is_video) in enumerate(segments):
         clip = work / f"bible_segment_{index:04d}.mp4"
         length = max(0.05, float(length))
@@ -213,9 +214,7 @@ def render_bible_video_chunked(
                 "-i", source,
                 "-vf", (
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-                    f"crop={width}:{height},fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
-                    f"format=yuv420p,fade=t=in:st=0:d={min(0.35, length / 4):.3f},"
-                    f"fade=t=out:st={max(0.0, length - min(0.35, length / 4)):.3f}:d={min(0.35, length / 4):.3f}"
+                    f"crop={width}:{height},fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
                 ),
                 "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "20",
                 "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
@@ -223,28 +222,42 @@ def render_bible_video_chunked(
         else:
             command = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                "-loop", "1", "-t", f"{length:.6f}", "-i", source,
+                "-i", source,
                 "-vf", (
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-                    f"crop={width}:{height},fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
-                    f"format=yuv420p,"
-                    f"fade=t=in:st=0:d={min(0.35, length / 4):.3f},"
-                    f"fade=t=out:st={max(0.0, length - min(0.35, length / 4)):.3f}:d={min(0.35, length / 4):.3f}"
+                    f"crop={width}:{height},zoompan=z='min(zoom+0.0012,1.08)':"
+                    f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={max(1, round(length * fps))}:"
+                    f"s={width}x{height}:fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
                 ),
+                "-frames:v", str(max(1, round(length * fps))),
                 "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "20",
                 "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
             ]
         run(command)
         rendered.append(clip)
+        rendered_lengths.append(length)
 
-    concat_list = work / "bible_segments.txt"
-    concat_list.write_text("".join(f"file '{path.resolve()}'\n" for path in rendered), encoding="utf-8")
-    silent = work / "bible_silent.mp4"
-    run([
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-        "-f", "concat", "-safe", "0", "-i", str(concat_list),
-        "-c", "copy", "-movflags", "+faststart", str(silent),
-    ])
+    # Crossfade only two already-rendered clips at a time. This restores real
+    # transitions without recreating the old all-input xfade memory spike.
+    silent = rendered[0]
+    accumulated_duration = rendered_lengths[0]
+    for index in range(1, len(rendered)):
+        transition_duration = min(0.8, accumulated_duration / 2, rendered_lengths[index] / 2)
+        transition = BIBLE_XFADE_TRANSITIONS[(index - 1) % len(BIBLE_XFADE_TRANSITIONS)]
+        joined = work / f"bible_joined_{index:04d}.mp4"
+        run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-i", str(silent), "-i", str(rendered[index]),
+            "-filter_complex", (
+                f"[0:v][1:v]xfade=transition={transition}:duration={transition_duration:.3f}:"
+                f"offset={max(0.0, accumulated_duration - transition_duration):.3f},"
+                f"fps={fps},settb=AVTB,format=yuv420p[v]"
+            ),
+            "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+            "-pix_fmt", "yuv420p", "-r", str(fps), str(joined),
+        ])
+        silent = joined
+        accumulated_duration += rendered_lengths[index] - transition_duration
 
     escaped_subtitle = _escape_filter_path(subtitle_path)
     total = duration_seconds + music_tail_seconds
