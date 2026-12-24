@@ -4,7 +4,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from photo_video import BIBLE_XFADE_TRANSITIONS, build_bible_photo_video_ffmpeg_command
+from photo_video import (
+    BIBLE_XFADE_TRANSITIONS,
+    build_bible_photo_video_ffmpeg_command,
+    build_bible_video_montage_ffmpeg_command,
+)
 from remote_worker import render_job
 
 
@@ -26,6 +30,8 @@ class BibleRenderCommandTests(unittest.TestCase):
         self.assertIn("[voicemix][music]amix=inputs=2", graph)
         self.assertIn("volume=1.0800", graph)
         self.assertIn("acompressor=threshold=0.08:ratio=2.5", graph)
+        self.assertIn("afade=t=out:st=900.000000:d=3.000000", graph)
+        self.assertIn("duration=longest", graph)
         self.assertIn("[50:a:0]aresample=48000", graph)
         self.assertIn("[51:a:0]aresample=48000", graph)
         self.assertIn("ass=filename='voice.ass'", graph)
@@ -36,7 +42,7 @@ class BibleRenderCommandTests(unittest.TestCase):
         self.assertIn("-stream_loop", command)
         self.assertGreater(command.count("one.jpg"), 1)
         output_duration_index = command.index("-t", command.index("-filter_complex"))
-        self.assertEqual(command[output_duration_index + 1], "900.000000")
+        self.assertEqual(command[output_duration_index + 1], "903.000000")
         self.assertEqual(set(BIBLE_XFADE_TRANSITIONS), {"fade", "dissolve", "smoothleft", "smoothright", "smoothup", "smoothdown"})
 
     def test_rejects_empty_images_or_invalid_audio_levels(self):
@@ -63,6 +69,24 @@ class BibleRenderCommandTests(unittest.TestCase):
         # All supplied images remain in the command; the renderer adapts the
         # crossfade duration instead of dropping images.
         self.assertEqual(sum(path in command for path in image_paths), len(image_paths))
+
+    def test_video_segments_fill_16_9_without_padding_or_second_zoom(self):
+        command = build_bible_video_montage_ffmpeg_command(
+            [("source.mp4", 0.0, 12.0, True)],
+            "out.mp4",
+            "voice.wav",
+            "music.wav",
+            duration_seconds=12,
+            subtitle_path="captions.ass",
+            width=1920,
+            height=1080,
+        )
+        graph = command[command.index("-filter_complex") + 1]
+        self.assertIn("scale=1920:1080:force_original_aspect_ratio=increase", graph)
+        self.assertIn("crop=1920:1080", graph)
+        self.assertNotIn("pad=1920:1080", graph)
+        self.assertNotIn("crop=w='iw/(1+", graph)
+        self.assertIn("afade=t=out:st=12.000000:d=3.000000", graph)
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is required")
@@ -133,7 +157,7 @@ class BibleRenderFFmpegTests(unittest.TestCase):
                 ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(result)],
                 capture_output=True, text=True, timeout=20, check=True,
             )
-            self.assertAlmostEqual(float(probe.stdout.strip()), 3.0, delta=0.35)
+            self.assertAlmostEqual(float(probe.stdout.strip()), 6.0, delta=0.35)
             streams = subprocess.run(
                 ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(result)],
                 capture_output=True, text=True, timeout=20, check=True,

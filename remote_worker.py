@@ -253,12 +253,12 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                 transition_seconds=float(options.get("transition_seconds", 10.0)),
                 music_volume=float(options.get("music_volume", 1.08)),
                 voice_volume=float(options.get("voice_volume", 1.0)),
+                music_tail_seconds=float(options.get("music_tail_seconds", 3.0)),
                 image_interval_seconds=float(options.get("image_interval_seconds", 18.0)),
                 width=int(options.get("width", 3840)), height=int(options.get("height", 2160)),
                 fps=int(options.get("fps", 24)),
             )
         else:
-            rng = random.Random("|".join(media_paths) + f":{voiceover_duration:.3f}")
             video_durations = {
                 path: probe_media_duration(path)
                 for path in media_paths
@@ -266,29 +266,34 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             }
             segments: list[tuple[str, float, float, bool]] = []
             remaining = voiceover_duration
+            # Play every supplied visual in input order. Video sources always
+            # start at 0 and continue to their real end; never choose a random
+            # middle offset. If the narration outlasts the source collection,
+            # repeat the collection from its beginning.
             while remaining > 0.05:
-                path = rng.choice(media_paths)
-                is_video = path in video_durations
-                # Long visual holds are important for the Bible style. The
-                # montage function applies a slow crossfade between segments.
-                requested = max(5.0, min(remaining, rng.uniform(10.0, 18.0)))
-                if is_video:
-                    source_duration = video_durations[path]
-                    length = min(requested, source_duration)
-                    start = rng.uniform(0.0, max(0.0, source_duration - length))
-                else:
-                    length = requested
-                    start = 0.0
-                if length <= 0.05:
-                    continue
-                segments.append((path, start, length, is_video))
-                remaining -= length
+                progressed = False
+                for path in media_paths:
+                    if remaining <= 0.05:
+                        break
+                    is_video = path in video_durations
+                    if is_video:
+                        length = min(remaining, video_durations[path])
+                    else:
+                        length = min(remaining, 15.0)
+                    if length <= 0.05:
+                        continue
+                    segments.append((path, 0.0, length, is_video))
+                    remaining -= length
+                    progressed = True
+                if not progressed:
+                    raise RuntimeError("Bible visuals have no usable duration.")
             command = build_bible_video_montage_ffmpeg_command(
                 segments, str(output), str(voiceover_path), str(background_music_path),
                 duration_seconds=voiceover_duration, subtitle_path=subtitle_path,
                 transition_seconds=float(options.get("transition_seconds", 10.0)),
                 music_volume=float(options.get("music_volume", 1.08)),
                 voice_volume=float(options.get("voice_volume", 1.0)),
+                music_tail_seconds=float(options.get("music_tail_seconds", 3.0)),
                 width=int(options.get("width", 3840)), height=int(options.get("height", 2160)),
                 fps=int(options.get("fps", 24)),
             )

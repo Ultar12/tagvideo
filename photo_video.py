@@ -181,6 +181,7 @@ def build_bible_photo_video_ffmpeg_command(
     transition_seconds: float = 5.0,
     music_volume: float = 1.08,
     voice_volume: float = 1.0,
+    music_tail_seconds: float = 3.0,
     image_interval_seconds: float = 18.0,
     width: int = 3840,
     height: int = 2160,
@@ -193,6 +194,7 @@ def build_bible_photo_video_ffmpeg_command(
     transition_seconds = float(transition_seconds)
     music_volume = float(music_volume)
     voice_volume = float(voice_volume)
+    music_tail_seconds = float(music_tail_seconds)
     image_interval_seconds = float(image_interval_seconds)
     if not math.isfinite(duration_seconds) or duration_seconds <= 0:
         raise ValueError("Voiceover duration must be greater than zero.")
@@ -202,6 +204,8 @@ def build_bible_photo_video_ffmpeg_command(
         raise ValueError("Image interval must be greater than zero.")
     if not 0.0 <= music_volume <= 1.2 or not 0.1 <= voice_volume <= 2.0:
         raise ValueError("Audio levels are outside the supported range.")
+    if not 0.0 <= music_tail_seconds <= 30.0:
+        raise ValueError("Music tail must be between 0 and 30 seconds.")
     if width < 2 or height < 2 or not 1 <= fps <= 60:
         raise ValueError("Invalid output dimensions or frame rate.")
 
@@ -296,8 +300,9 @@ def build_bible_photo_video_ffmpeg_command(
         f"atrim=duration={duration_seconds:.6f}[voiceclean]",
         "[voiceclean]anull[voicemix]",
         f"[{music_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        f"volume={music_volume:.4f},atrim=duration={duration_seconds:.6f}[music]",
-        "[voicemix][music]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+        f"volume={music_volume:.4f},atrim=duration={duration_seconds + music_tail_seconds:.6f},"
+        f"afade=t=out:st={duration_seconds:.6f}:d={music_tail_seconds:.6f}[music]",
+        "[voicemix][music]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
         "alimiter=limit=0.95[aout]",
     ])
     command.extend([
@@ -305,7 +310,7 @@ def build_bible_photo_video_ffmpeg_command(
         # single continuous xfade graph.
         "-filter_complex_threads", "1",
         "-filter_complex", ";".join(filters), "-map", "[captioned]", "-map", "[aout]",
-        "-t", f"{duration_seconds:.6f}", "-shortest",
+        "-t", f"{duration_seconds + music_tail_seconds:.6f}",
         "-c:v", "libx264", "-threads", "2", "-preset", "medium", "-crf", "20", "-profile:v", "high",
         "-pix_fmt", "yuv420p", "-r", str(fps), "-colorspace", "bt709",
         "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -326,6 +331,7 @@ def build_bible_video_montage_ffmpeg_command(
     transition_seconds: float = 10.0,
     music_volume: float = 1.08,
     voice_volume: float = 1.0,
+    music_tail_seconds: float = 3.0,
     width: int = 3840,
     height: int = 2160,
     fps: int = 24,
@@ -346,6 +352,8 @@ def build_bible_video_montage_ffmpeg_command(
         raise ValueError("Transition duration must be greater than zero.")
     if not 0.0 <= float(music_volume) <= 1.2 or not 0.1 <= float(voice_volume) <= 2.0:
         raise ValueError("Audio levels are outside the supported range.")
+    if not 0.0 <= float(music_tail_seconds) <= 30.0:
+        raise ValueError("Music tail must be between 0 and 30 seconds.")
 
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
     for path, start, length, is_video in segments:
@@ -362,21 +370,15 @@ def build_bible_video_montage_ffmpeg_command(
     for index, (_, _, length, is_video) in enumerate(segments):
         label = f"seg{index}"
         base = (
-            f"[{index}:v]scale={int(width * 0.97)}:{int(height * 0.97)}:"
-            f"force_original_aspect_ratio=decrease:flags=lanczos,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"[{index}:v]scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={width}:{height},"
             f"fps={fps},setsar=1,format=yuv420p"
         )
         if is_video:
-            # Slowly zoom source videos from 100% to 120% while preserving their
-            # motion. The following xfade then transitions to the next visual.
-            zoom_seconds = max(5.0, float(length))
-            video_filter = (
-                f"{base},crop=w='iw/(1+0.20*min(t/{zoom_seconds:.6f},1))':"
-                f"h='ih/(1+0.20*min(t/{zoom_seconds:.6f},1))':"
-                "x='(iw-ow)/2':y='(ih-oh)/2',"
-                f"scale={width}:{height},setpts=PTS-STARTPTS,settb=AVTB"
-            )
+            # Fill the 16:9 canvas at native scale and crop only excess edges.
+            # Do not shrink the source into a padded mini-video or apply a
+            # second zoom that hides the beginning and ending of the clip.
+            video_filter = f"{base},setpts=PTS-STARTPTS,settb=AVTB"
         else:
             # Restore the slow Ken Burns motion for still Bible visuals.
             zoom_frames = max(1, round(float(length) * fps))
@@ -420,13 +422,14 @@ def build_bible_video_montage_ffmpeg_command(
         f"volume={float(voice_volume):.4f},atrim=duration={duration_seconds:.6f}[voiceclean]",
         "[voiceclean]anull[voicemix]",
         f"[{music_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        f"volume={float(music_volume):.4f},atrim=duration={duration_seconds:.6f}[music]",
-        "[voicemix][music]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+        f"volume={float(music_volume):.4f},atrim=duration={duration_seconds + float(music_tail_seconds):.6f},"
+        f"afade=t=out:st={duration_seconds:.6f}:d={float(music_tail_seconds):.6f}[music]",
+        "[voicemix][music]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
         "alimiter=limit=0.95[aout]",
     ])
     command.extend([
         "-filter_complex_threads", "1", "-filter_complex", ";".join(filters),
-        "-map", "[captioned]", "-map", "[aout]", "-t", f"{duration_seconds:.6f}",
+        "-map", "[captioned]", "-map", "[aout]", "-t", f"{duration_seconds + float(music_tail_seconds):.6f}",
         "-c:v", "libx264", "-threads", "2", "-preset", "medium", "-crf", "20",
         "-profile:v", "high", "-pix_fmt", "yuv420p", "-r", str(fps),
         "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
