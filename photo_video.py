@@ -179,7 +179,7 @@ def build_bible_photo_video_ffmpeg_command(
     subtitle_path: str | os.PathLike[str],
     transition_picker: Callable[[Sequence[str]], str] | None = None,
     transition_seconds: float = 5.0,
-    music_volume: float = 0.20,
+    music_volume: float = 1.0,
     voice_volume: float = 1.0,
     image_interval_seconds: float = 18.0,
     width: int = 3840,

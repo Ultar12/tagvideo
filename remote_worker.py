@@ -253,7 +253,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             duration_seconds=voiceover_duration,
             subtitle_path=subtitle_path,
             transition_seconds=float(options.get("transition_seconds", 5.0)),
-            music_volume=float(options.get("music_volume", 0.20)),
+            music_volume=float(options.get("music_volume", 1.0)),
             voice_volume=float(options.get("voice_volume", 1.0)),
             image_interval_seconds=float(options.get("image_interval_seconds", 18.0)),
             width=int(options.get("width", 3840)),
