@@ -420,9 +420,12 @@ def build_bible_photo_video_ffmpeg_command(
             "ih/2-(ih/zoom/2)"
         )
         filters.append(
-            f"[{index}:v]scale={int(width * 0.97)}:{int(height * 0.97)}:"
-            f"force_original_aspect_ratio=decrease:flags=lanczos,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            # Normalize the still to the exact output canvas first. The zoom
+            # must happen only after this step; the old 97% scale plus padding
+            # made the opening frame start at the wrong apparent size.
+            f"[{index}:v]scale={width}:{height}:"
+            f"force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={width}:{height},"
             f"fps={fps},setsar=1,format=yuv420p,"
             f"zoompan=z='min(1+0.17*on/{zoom_frames},1.20)':"
             f"x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps={fps},"

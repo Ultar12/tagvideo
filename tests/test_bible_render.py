@@ -35,7 +35,7 @@ class BibleRenderCommandTests(unittest.TestCase):
                     self.assertEqual(set(media[:index]), {Path(path).name for path in image_paths})
                     break
 
-    def test_visual_plan_holds_short_visuals_for_random_five_to_seven_seconds(self):
+    def test_visual_plan_holds_short_visuals_for_random_six_to_seven_seconds(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-visual-plan-") as temp_dir:
             root = Path(temp_dir)
             for name in ("one.jpg", "two.jpg", "three.jpg"):
@@ -50,7 +50,7 @@ class BibleRenderCommandTests(unittest.TestCase):
             segments = load_visual_plan(
                 root, plan_path.name, [str(root / name) for name in ("one.jpg", "two.jpg", "three.jpg")], 12,
             )
-            self.assertGreaterEqual(segments[0][2], 5.0)
+            self.assertGreaterEqual(segments[0][2], 6.0)
             self.assertLessEqual(segments[0][2], 7.0)
             self.assertAlmostEqual(sum(item[2] for item in segments), 12.0)
 
@@ -76,7 +76,9 @@ class BibleRenderCommandTests(unittest.TestCase):
         self.assertIn("[50:a:0]aresample=48000", graph)
         self.assertIn("[51:a:0]aresample=48000", graph)
         self.assertIn("ass=filename='voice.ass'", graph)
-        self.assertIn("pad=3840:2160", graph)
+        self.assertIn("scale=3840:2160:force_original_aspect_ratio=increase", graph)
+        self.assertIn("crop=3840:2160", graph)
+        self.assertNotIn("scale=3724:2095", graph)
         self.assertIn("s=3840x2160:fps=24", graph)
         self.assertIn("voice.wav", command)
         self.assertIn("music.wav", command)
