@@ -220,6 +220,18 @@ def build_photo_video_ffmpeg_command(
     return command
 
 
+# Bible output is a watch/streaming copy, not a 4K master: 720p with a hard
+# bitrate cap so the Watch link starts instantly, uses little data, and never
+# stalls mid-playback. CRF alone lets busy scenes spike far above what a
+# phone connection can sustain, hence maxrate + a small VBV buffer.
+BIBLE_STREAM_WIDTH = 1280
+BIBLE_STREAM_HEIGHT = 720
+BIBLE_VIDEO_BITRATE = "1500k"
+BIBLE_VIDEO_MAXRATE = "1800k"
+BIBLE_VIDEO_BUFSIZE = "3600k"
+BIBLE_AUDIO_BITRATE = "128k"
+
+
 BIBLE_XFADE_TRANSITIONS = (
     "fade", "dissolve", "smoothleft", "smoothright", "smoothup", "smoothdown",
 )
@@ -238,8 +250,8 @@ def render_bible_video_chunked(
     music_volume: float = 1.08,
     voice_volume: float = 1.0,
     music_tail_seconds: float = 3.0,
-    width: int = 3840,
-    height: int = 2160,
+    width: int = BIBLE_STREAM_WIDTH,
+    height: int = BIBLE_STREAM_HEIGHT,
     fps: int = 24,
     progress_callback: Callable[[int, str], None] | None = None,
     voiceover_start_seconds: float = 0.0,
@@ -404,8 +416,9 @@ def render_bible_video_chunked(
         "-i", str(silent), "-i", voiceover_path, "-stream_loop", "-1", "-i", background_music_path,
         "-filter_complex", f"[0:v]tpad=stop_mode=clone:stop_duration={music_tail_seconds:.6f},ass=filename='{escaped_subtitle}'[vout];{audio_graph}",
         "-map", "[vout]", "-map", "[aout]", "-t", f"{total:.6f}",
-        "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0", "-pix_fmt", "yuv420p",
-        "-r", str(fps), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "0", "-pix_fmt", "yuv420p",
+        "-b:v", BIBLE_VIDEO_BITRATE, "-maxrate", BIBLE_VIDEO_MAXRATE, "-bufsize", BIBLE_VIDEO_BUFSIZE,
+        "-r", str(fps), "-c:a", "aac", "-b:a", BIBLE_AUDIO_BITRATE, "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", output_path,
     ])
     silent.unlink(missing_ok=True)
@@ -427,8 +440,8 @@ def build_bible_photo_video_ffmpeg_command(
     voice_volume: float = 1.0,
     music_tail_seconds: float = 3.0,
     image_interval_seconds: float = 18.0,
-    width: int = 3840,
-    height: int = 2160,
+    width: int = BIBLE_STREAM_WIDTH,
+    height: int = BIBLE_STREAM_HEIGHT,
     fps: int = 24,
     voiceover_start_seconds: float = 0.0,
 ) -> list[str]:
@@ -564,10 +577,11 @@ def build_bible_photo_video_ffmpeg_command(
         "-filter_complex_threads", "1",
         "-filter_complex", ";".join(filters), "-map", "[captioned]", "-map", "[aout]",
         "-t", f"{duration_seconds + music_tail_seconds:.6f}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "0", "-profile:v", "high",
-        "-pix_fmt", "yuv420p", "-r", str(fps), "-colorspace", "bt709",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "0", "-profile:v", "high",
+        "-pix_fmt", "yuv420p", "-b:v", BIBLE_VIDEO_BITRATE, "-maxrate", BIBLE_VIDEO_MAXRATE,
+        "-bufsize", BIBLE_VIDEO_BUFSIZE, "-r", str(fps), "-colorspace", "bt709",
         "-color_primaries", "bt709", "-color_trc", "bt709",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-c:a", "aac", "-b:a", BIBLE_AUDIO_BITRATE, "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", output_path,
     ])
     return command
@@ -585,8 +599,8 @@ def build_bible_video_montage_ffmpeg_command(
     music_volume: float = 1.08,
     voice_volume: float = 1.0,
     music_tail_seconds: float = 3.0,
-    width: int = 3840,
-    height: int = 2160,
+    width: int = BIBLE_STREAM_WIDTH,
+    height: int = BIBLE_STREAM_HEIGHT,
     fps: int = 24,
     voiceover_start_seconds: float = 0.0,
 ) -> list[str]:
@@ -684,10 +698,11 @@ def build_bible_video_montage_ffmpeg_command(
     command.extend([
         "-filter_complex_threads", "1", "-filter_complex", ";".join(filters),
         "-map", "[captioned]", "-map", "[aout]", "-t", f"{duration_seconds + float(music_tail_seconds):.6f}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "0",
-        "-profile:v", "high", "-pix_fmt", "yuv420p", "-r", str(fps),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "0",
+        "-profile:v", "high", "-pix_fmt", "yuv420p", "-b:v", BIBLE_VIDEO_BITRATE,
+        "-maxrate", BIBLE_VIDEO_MAXRATE, "-bufsize", BIBLE_VIDEO_BUFSIZE, "-r", str(fps),
         "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-c:a", "aac", "-b:a", BIBLE_AUDIO_BITRATE, "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", output_path,
     ])
     return command
