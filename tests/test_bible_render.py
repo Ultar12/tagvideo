@@ -23,13 +23,14 @@ class BibleRenderCommandTests(unittest.TestCase):
                 path.touch()
                 image_paths.append(str(path))
             cues = [
-                {"start": index * 2, "end": (index + 1) * 2, "text": f"scene {index}"}
+                {"start": index * 5, "end": (index + 1) * 5, "text": f"scene {index}"}
                 for index in range(6)
             ]
-            plan = build_visual_plan(image_paths, cues, duration_seconds=12, seed=7)
+            plan = build_visual_plan(image_paths, cues, duration_seconds=30, seed=7)
             media = [entry["media"] for entry in plan]
             self.assertGreaterEqual(len(media), 3)
             self.assertEqual(len(set(media[:3])), 3)
+            self.assertTrue(all("query" in entry and "slot" in entry for entry in plan))
             for index, item in enumerate(media):
                 if item in media[:index]:
                     self.assertEqual(set(media[:index]), {Path(path).name for path in image_paths})
