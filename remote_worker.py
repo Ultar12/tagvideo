@@ -153,11 +153,11 @@ def probe_media_duration(media_path: str) -> float:
 def load_visual_plan(job_dir: Path, plan_name: str, media_paths: list[str], duration: float) -> list[tuple[str, float, float, bool]]:
     """Convert TG_TAG's matched timeline into renderer segments safely.
 
-    The narration cue timeline remains untouched, but short visual changes are
-    rate-limited to a deterministic random hold between five and seven
-    seconds. A short matched cue therefore keeps its selected image until the
-    next valid visual boundary instead of causing a rapid slideshow. Subtitles
-    and the voiceover still use their original timestamps.
+    The narration cue timeline remains untouched, but visual changes are
+    rate-limited to a deterministic random hold between seven and eight
+    seconds. Every uploaded visual is consumed at most once before a repeat is
+    permitted, even when the cue plan contains fewer entries than the video
+    needs. Subtitles and the voiceover still use their original timestamps.
     """
     plan_path = job_dir / plan_name
     if not plan_path.is_file():
@@ -194,6 +194,7 @@ def load_visual_plan(job_dir: Path, plan_name: str, media_paths: list[str], dura
     # inside that hold. This changes only the visual-change schedule; the
     # voiceover and ASS subtitle timings continue to use the original timeline.
     segments: list[tuple[str, float, float, bool]] = []
+    used_paths: set[str] = set()
     cursor = 0.0
     index = 0
     hold_rng = random.Random(len(planned) * 7919 + round(duration * 100))
@@ -202,15 +203,40 @@ def load_visual_plan(job_dir: Path, plan_name: str, media_paths: list[str], dura
         start = max(cursor, start)
         if start >= duration - 0.05:
             break
+        # The semantic matcher may repeat a cue after exhausting its own
+        # candidate list. Prefer an uploaded visual that has not appeared in
+        # the rendered timeline yet, so the available unique slots are used
+        # before any repeat is introduced.
+        if path in used_paths:
+            unused = [candidate for candidate in media_paths if candidate not in used_paths]
+            if unused:
+                path = unused[0]
+                is_video = Path(path).suffix.lower() not in IMAGE_EXTS
         target_hold = hold_rng.uniform(MIN_BIBLE_VISUAL_SECONDS, MAX_BIBLE_VISUAL_HOLD_SECONDS)
         hold_end = min(duration, max(end, start + target_hold))
         segments.append((path, 0.0, hold_end - start, is_video))
+        used_paths.add(path)
         cursor = hold_end
         index += 1
         while index < len(planned) and planned[index][2] <= cursor + 0.05:
             index += 1
+    # The cue plan can end before the narration. Continue with unused uploads
+    # as fresh visual slots instead of extending the last image repeatedly.
+    unused_paths = [path for path in media_paths if path not in used_paths]
+    for path in unused_paths:
+        if cursor >= duration - 0.05:
+            break
+        target_hold = hold_rng.uniform(MIN_BIBLE_VISUAL_SECONDS, MAX_BIBLE_VISUAL_HOLD_SECONDS)
+        hold_end = min(duration, cursor + target_hold)
+        is_video = Path(path).suffix.lower() not in IMAGE_EXTS
+        segments.append((path, 0.0, hold_end - cursor, is_video))
+        used_paths.add(path)
+        cursor = hold_end
     if segments and cursor < duration - 0.05:
-        path, _, _, is_video = planned[-1]
+        # Repetition is now an explicit last resort only after all supplied
+        # visuals have been consumed.
+        path = segments[-1][0]
+        is_video = Path(path).suffix.lower() not in IMAGE_EXTS
         segments.append((path, 0.0, duration - cursor, is_video))
     return segments
 

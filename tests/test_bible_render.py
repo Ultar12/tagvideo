@@ -54,6 +54,23 @@ class BibleRenderCommandTests(unittest.TestCase):
             self.assertLessEqual(segments[0][2], 8.0)
             self.assertAlmostEqual(sum(item[2] for item in segments), 12.0)
 
+    def test_unused_uploads_fill_remaining_slots_before_repeats(self):
+        with tempfile.TemporaryDirectory(prefix="tagvideo-unique-slots-") as temp_dir:
+            root = Path(temp_dir)
+            names = [f"image-{index}.jpg" for index in range(5)]
+            for name in names:
+                (root / name).touch()
+            plan_path = root / "plan.json"
+            plan_path.write_text(
+                '[{"media":"image-0.jpg","start":0,"end":2}]',
+                encoding="utf-8",
+            )
+            segments = load_visual_plan(
+                root, plan_path.name, [str(root / name) for name in names], 30,
+            )
+            selected = [Path(segment[0]).name for segment in segments]
+            self.assertEqual(selected[:5], names)
+
     def test_command_has_slow_motion_calm_transitions_and_ducked_mix(self):
         command = build_bible_photo_video_ffmpeg_command(
             ["one.jpg", "two.jpg", "three.jpg"],
