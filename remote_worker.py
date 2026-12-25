@@ -27,6 +27,7 @@ from beat_montage import (
 from auto_caption import generate_ass_captions
 from photo_video import (
     SECONDS_PER_PHOTO,
+    detect_first_audible_start,
     build_bible_photo_video_ffmpeg_command,
     build_bible_video_montage_ffmpeg_command,
     build_photo_video_ffmpeg_command,
@@ -34,6 +35,7 @@ from photo_video import (
 )
 from video_enhancer import build_enhance_filter, strip_metadata_flags
 from visual_matcher import build_visual_plan
+from video_dimensions import get_dimensions_for_aspect, probe_media_dimensions
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 MIN_BIBLE_VISUAL_SECONDS = 7.0
@@ -349,7 +351,16 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         background_music_path = job_dir / background_music_name
         if not voiceover_path.is_file() or not background_music_path.is_file():
             raise RuntimeError("The uploaded voiceover or background music file is missing.")
-        voiceover_duration = probe_media_duration(str(voiceover_path))
+        raw_voiceover_duration = probe_media_duration(str(voiceover_path))
+        # Bible videos start where the sound is first heard, not at a fixed
+        # skip: drop leading silence from the narration timeline and shift
+        # every cue/visual timestamp onto the trimmed timeline.
+        voiceover_start = detect_first_audible_start(
+            str(voiceover_path), total_duration=raw_voiceover_duration
+        )
+        if raw_voiceover_duration - voiceover_start <= 0.5:
+            voiceover_start = 0.0
+        voiceover_duration = max(0.1, raw_voiceover_duration - voiceover_start)
         maximum_duration = max(1.0, float(options.get("max_output_seconds", 1800.0)))
         if voiceover_duration > maximum_duration:
             raise RuntimeError(
@@ -368,6 +379,20 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             cues_path = job_dir / visual_cues_name
             try:
                 cues = json.loads(cues_path.read_text(encoding="utf-8"))
+                if voiceover_start > 0 and isinstance(cues, list):
+                    shifted = []
+                    for cue in cues:
+                        if not isinstance(cue, dict):
+                            continue
+                        try:
+                            c_start = float(cue.get("start", 0.0)) - voiceover_start
+                            c_end = float(cue.get("end", 0.0)) - voiceover_start
+                        except (TypeError, ValueError):
+                            continue
+                        if c_end <= 0:
+                            continue
+                        shifted.append({**cue, "start": max(0.0, c_start), "end": c_end})
+                    cues = shifted
             except (OSError, ValueError) as exc:
                 raise RuntimeError(f"The narration cue file could not be read: {exc}") from exc
             image_paths = [path for path in media_paths if Path(path).suffix.lower() in IMAGE_EXTS]
@@ -382,7 +407,22 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                 generated_plan_path.write_text(json.dumps(generated_plan, ensure_ascii=False), encoding="utf-8")
                 visual_plan_name = generated_plan_path.name
         if visual_plan_name:
-            segments = load_visual_plan(job_dir, visual_plan_name, media_paths, voiceover_duration)
+            # The plan was built on the raw narration timeline; move it onto
+            # the trimmed (first-audible) timeline the renderer now uses.
+            raw_segments = load_visual_plan(
+                job_dir, visual_plan_name, media_paths, raw_voiceover_duration
+            )
+            segments = []
+            for path, seg_start, seg_length, is_video in raw_segments:
+                shifted_start = seg_start - voiceover_start
+                if shifted_start + seg_length <= 0:
+                    continue
+                if shifted_start < 0:
+                    seg_length += shifted_start
+                    shifted_start = 0.0
+                if seg_length <= 0.05:
+                    continue
+                segments.append((path, shifted_start, seg_length, is_video))
         if not segments:
             remaining = voiceover_duration
             # Legacy fallback: process the ordered collection repeatedly when no
@@ -413,6 +453,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             height=int(options.get("height", 2160)),
             fps=int(options.get("fps", 24)),
             progress_callback=report_progress,
+            voiceover_start_seconds=voiceover_start,
         )
         return output
 
@@ -659,30 +700,28 @@ def upscale_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     source = job_dir / files["input"]
     is_image = source.suffix.lower() in IMAGE_EXTS
     output = job_dir / ("upscaled_4k.jpg" if is_image else "upscaled_4k.mp4")
+    # 4K means a 3840-pixel longest edge at the SOURCE aspect ratio. The old
+    # fixed 3840x2160 canvas either cropped the picture (increase+crop) or
+    # letterboxed it (decrease+pad); both are gone.
+    resolution = str(options.get("resolution") or "4k").strip().lower()
+    try:
+        source_width, source_height = probe_media_dimensions(str(source))
+    except Exception:
+        source_width, source_height = 1920, 1080
+    target_width, target_height = get_dimensions_for_aspect(
+        source_width, source_height, resolution
+    )
     if is_image:
         run_ffmpeg([
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-            "-vf", "scale=3840:2160:force_original_aspect_ratio=increase:flags=lanczos,crop=3840:2160:(iw-3840)/2:(ih-2160)/2,unsharp=5:5:0.35:5:5:0",
+            "-vf", f"scale={target_width}:{target_height}:flags=lanczos,unsharp=5:5:0.35:5:5:0",
             "-frames:v", "1", "-q:v", "2", str(output),
         ])
     else:
-        probe = subprocess.run(
-            [
-                "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", str(source),
-            ], capture_output=True, text=True, check=False,
-        )
-        try:
-            source_width, source_height = (
-                int(value) for value in probe.stdout.strip().split("x", 1)
-            )
-        except (TypeError, ValueError):
-            source_width, source_height = 1920, 1080
-        target_width, target_height = (2160, 3840) if source_height > source_width else (3840, 2160)
         run_ffmpeg([
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             "-fflags", "+genpts", "-i", str(source),
-            "-vf", f"scale={target_width}:{target_height}:force_original_aspect_ratio=increase:flags=lanczos,crop={target_width}:{target_height}:(iw-{target_width})/2:(ih-{target_height})/2,unsharp=5:5:0.35:5:5:0,format=yuv420p,setpts=PTS-STARTPTS",
+            "-vf", f"scale={target_width}:{target_height}:flags=lanczos,unsharp=5:5:0.35:5:5:0,format=yuv420p,setpts=PTS-STARTPTS",
             "-map", "0:v:0", "-map", "0:a?",
             "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-profile:v", "high", "-pix_fmt", "yuv420p",
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -702,7 +741,14 @@ def edit_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", str(start), "-i", str(source)]
     if duration is not None:
         command += ["-t", str(max(0.1, float(duration)))]
-    command += ["-vf", "scale=3840:2160:force_original_aspect_ratio=decrease,pad=3840:2160:(ow-iw)/2:(oh-ih)/2,format=yuv420p", "-c:v", "libx264", "-crf", "18", "-preset", "fast", "-profile:v", "high", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-movflags", "+faststart", str(output)]
+    # Keep the source aspect ratio (3840px longest edge); never pad onto a
+    # fixed 3840x2160 canvas.
+    try:
+        _sw, _sh = probe_media_dimensions(str(source))
+        _tw, _th = get_dimensions_for_aspect(_sw, _sh, "4k")
+    except Exception:
+        _tw, _th = 3840, 2160
+    command += ["-vf", f"scale={_tw}:{_th}:flags=lanczos,format=yuv420p", "-c:v", "libx264", "-crf", "18", "-preset", "fast", "-profile:v", "high", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-movflags", "+faststart", str(output)]
     run_ffmpeg(command)
     return output
 
@@ -721,12 +767,10 @@ def enhance_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         width, height = (int(value) for value in probe.stdout.strip().split("x", 1))
     except (TypeError, ValueError):
         width, height = 1920, 1080
-    # Always produce a UHD master while preserving the source orientation.
-    # Landscape becomes 3840x2160; portrait becomes 2160x3840.
-    if height > width:
-        width, height = 2160, 3840
-    else:
-        width, height = 3840, 2160
+    # UHD master at the source aspect ratio: 3840px longest edge, no fixed
+    # 3840x2160 canvas and no crop/pad (portrait stays portrait, square
+    # stays square).
+    width, height = get_dimensions_for_aspect(width, height, "4k")
     vf = build_enhance_filter(
         width, height,
         preset=str(options.get("preset", "cinema_warm")),

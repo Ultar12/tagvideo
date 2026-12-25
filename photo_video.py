@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import re
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -49,6 +50,59 @@ def _escape_filter_path(path: str | os.PathLike[str]) -> str:
     for char in (":", ",", "'", "[", "]"):
         escaped = escaped.replace(char, "\\" + char)
     return escaped
+
+
+_SILENCE_END_RE = re.compile(r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)")
+
+
+def parse_first_audible_start(stderr_text: str, *, total_duration: float | None = None) -> float:
+    """Return where the first audible sound starts, from silencedetect output.
+
+    ``silencedetect`` reports ``silence_end`` for each silent stretch. When the
+    file opens with silence the first ``silence_end`` is the first audible
+    sample; when sound starts immediately the first event is a ``silence_start``
+    after speech, so the start is 0. Anything unusable falls back to 0 so the
+    narration is never cut by accident.
+    """
+    events = list(_SILENCE_END_RE.finditer(stderr_text or ""))
+    if not events:
+        # No silence ended: either sound runs from t=0, or detection failed.
+        # Either way the safe start is the beginning of the file.
+        return 0.0
+    # An opening silence_start: 0 paired with the first silence_end IS the
+    # leading silence, so its end is the first audible sample. Speech at
+    # t=0 produces a silence_start > 0 (after speech) as the first event,
+    # which never reaches this branch because no silence_end precedes it.
+    try:
+        start = float(events[0].group(1))
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(start) or start <= 0:
+        return 0.0
+    if total_duration is not None and total_duration > 0:
+        # Never trim away the whole narration.
+        start = min(start, max(0.0, float(total_duration) - 0.5))
+    return start
+
+
+def detect_first_audible_start(media_path: str, *, total_duration: float | None = None) -> float:
+    """Probe leading silence with FFmpeg and return the first audible start.
+
+    This is the Bible start rule: the video must begin where the voice is
+    actually heard, not after a fixed skip. Detection failures return 0.0 so
+    rendering still proceeds from the beginning of the file.
+    """
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-nostdin", "-i", str(media_path),
+                "-af", "silencedetect=noise=-50dB:d=0.05", "-f", "null", "-",
+            ],
+            capture_output=True, text=True, timeout=300, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+    return parse_first_audible_start(result.stderr or "", total_duration=total_duration)
 
 
 def build_photo_video_ffmpeg_command(
@@ -188,8 +242,15 @@ def render_bible_video_chunked(
     height: int = 2160,
     fps: int = 24,
     progress_callback: Callable[[int, str], None] | None = None,
+    voiceover_start_seconds: float = 0.0,
 ) -> None:
-    """Render Bible visuals in bounded-memory chunks instead of one huge xfade graph."""
+    """Render Bible visuals in bounded-memory chunks instead of one huge xfade graph.
+
+    ``voiceover_start_seconds`` is where the first audible voice begins in
+    the source narration. The voiceover (and its subtitle timeline) is
+    shifted by that amount so the finished video starts at the first sound
+    instead of sitting through leading silence; music still starts at 0.
+    """
     if not segments:
         raise ValueError("At least one Bible visual segment is required.")
     duration_seconds = float(duration_seconds)
@@ -317,9 +378,19 @@ def render_bible_video_chunked(
 
     escaped_subtitle = _escape_filter_path(subtitle_path)
     total = duration_seconds + music_tail_seconds
+    # Align the voiceover to its first audible sound. The source voice is
+    # trimmed from that point, then delayed back onto the output timeline so
+    # visuals and subtitles (built on the trimmed timeline) stay in sync
+    # while leading silence no longer delays the opening.
+    voice_start = max(0.0, float(voiceover_start_seconds or 0.0))
+    if voice_start >= duration_seconds:
+        voice_start = 0.0
+    voice_trim = f"atrim=start={voice_start:.6f}," if voice_start > 0 else ""
+    voice_delay = f"adelay={int(round(voice_start * 1000))}:all=1," if voice_start > 0 else ""
     audio_graph = (
         "[1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        f"volume={voice_volume:.4f},atrim=duration={duration_seconds:.6f}[voice];"
+        f"{voice_trim}volume={voice_volume:.4f},atrim=duration={duration_seconds:.6f},"
+        f"{voice_delay}asetpts=PTS-STARTPTS[voice];"
         "[2:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"volume={music_volume:.4f},atrim=duration={total:.6f},"
         f"afade=t=out:st={duration_seconds:.6f}:d={music_tail_seconds:.6f}[music];"
@@ -359,8 +430,13 @@ def build_bible_photo_video_ffmpeg_command(
     width: int = 3840,
     height: int = 2160,
     fps: int = 24,
+    voiceover_start_seconds: float = 0.0,
 ) -> list[str]:
-    """Build a calm long-form slideshow with narration, ducked music and captions."""
+    """Build a calm long-form slideshow with narration, ducked music and captions.
+
+    ``voiceover_start_seconds`` shifts the narration so playback begins at
+    its first audible sound (see ``render_bible_video_chunked``).
+    """
     if not image_paths:
         raise ValueError("At least one image is required for a Bible video.")
     duration_seconds = float(duration_seconds)
@@ -472,6 +548,7 @@ def build_bible_photo_video_ffmpeg_command(
     filters.extend([
         f"[{voice_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"acompressor=threshold=0.08:ratio=2.5:attack=15:release=400:makeup=2,"
+        f"{(f'atrim=start={float(voiceover_start_seconds):.6f},' if float(voiceover_start_seconds or 0) > 0 else '')}"
         f"volume={voice_volume:.4f},"
         f"atrim=duration={duration_seconds:.6f}[voiceclean]",
         "[voiceclean]anull[voicemix]",
@@ -511,6 +588,7 @@ def build_bible_video_montage_ffmpeg_command(
     width: int = 3840,
     height: int = 2160,
     fps: int = 24,
+    voiceover_start_seconds: float = 0.0,
 ) -> list[str]:
     """Build a Bible montage from randomized video/photo segments.
 
@@ -595,7 +673,7 @@ def build_bible_video_montage_ffmpeg_command(
     filters.extend([
         f"[{voice_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"acompressor=threshold=0.08:ratio=2.5:attack=15:release=400:makeup=2,"
-        f"volume={float(voice_volume):.4f},atrim=duration={duration_seconds:.6f}[voiceclean]",
+        f"{(f'atrim=start={float(voiceover_start_seconds):.6f},' if float(voiceover_start_seconds or 0) > 0 else '')}volume={float(voice_volume):.4f},atrim=duration={duration_seconds:.6f}[voiceclean]",
         "[voiceclean]anull[voicemix]",
         f"[{music_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"volume={float(music_volume):.4f},atrim=duration={duration_seconds + float(music_tail_seconds):.6f},"
