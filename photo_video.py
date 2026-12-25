@@ -169,6 +169,7 @@ def build_photo_video_ffmpeg_command(
 BIBLE_XFADE_TRANSITIONS = (
     "fade", "dissolve", "smoothleft", "smoothright", "smoothup", "smoothdown",
 )
+BIBLE_TRANSITION_SECONDS = 3.0
 
 
 def render_bible_video_chunked(
@@ -222,8 +223,12 @@ def render_bible_video_chunked(
                 "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
             ]
         else:
+            # Render a moving tail beyond the semantic hold. The tail is used
+            # during the crossfade so the zoom continues while the next image
+            # enters instead of freezing on the last frame.
+            render_length = length + BIBLE_TRANSITION_SECONDS
             motion = index % 4
-            progress = f"min(on/{max(1, round(length * fps))},1)"
+            progress = f"min(on/{max(1, round(render_length * fps))},1)"
             x_expression = (
                 f"(iw-iw/zoom)*{progress}" if motion == 0 else
                 f"(iw-iw/zoom)*(1-{progress})" if motion == 1 else
@@ -240,10 +245,10 @@ def render_bible_video_chunked(
                 "-vf", (
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
                     f"crop={width}:{height},zoompan=z='min(1+0.20*on/{max(1, round(length * fps))},1.20)':"
-                    f"x='{x_expression}':y='{y_expression}':d={max(1, round(length * fps))}:"
+                    f"x='{x_expression}':y='{y_expression}':d={max(1, round(render_length * fps))}:"
                     f"s={width}x{height}:fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
                 ),
-                "-frames:v", str(max(1, round(length * fps))),
+                "-frames:v", str(max(1, round(render_length * fps))),
                 "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0",
                 "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
             ]
@@ -275,10 +280,9 @@ def render_bible_video_chunked(
             # use the full available visual window instead of being limited
             # to half of each clip. This gives the calm, slow Bible dissolve
             # while still starting at the narration boundary.
-            # Keep the first still fully readable for its complete hold. A
-            # short, gentle fade after that hold prevents the next image from
-            # visually intruding several seconds early.
-            transition_duration = min(1.2, second_duration)
+            # Keep the first still fully readable for its complete hold, then
+            # use a slow overlap while both stills continue their zoom motion.
+            transition_duration = min(BIBLE_TRANSITION_SECONDS, second_duration)
             transition = BIBLE_XFADE_TRANSITIONS[completed_merges % len(BIBLE_XFADE_TRANSITIONS)]
             joined = work / f"bible_joined_r{round_index:02d}_{pair_index // 2:04d}.mp4"
             run([
