@@ -233,9 +233,19 @@ BIBLE_AUDIO_BITRATE = "128k"
 
 
 BIBLE_XFADE_TRANSITIONS = (
-    "fade", "dissolve", "smoothleft", "smoothright", "smoothup", "smoothdown",
+    "fade", "dissolve", "wipeleft", "wiperight", "slideleft", "slideright",
+    "circleopen", "circleclose", "circlecrop", "rectcrop", "radial",
+    "smoothleft", "smoothright", "smoothup", "smoothdown",
+    "vertopen", "vertclose", "horzopen", "horzclose",
 )
 BIBLE_TRANSITION_SECONDS = 3.0
+BIBLE_EFFECT_FILTERS = (
+    "eq=saturation=1.03:contrast=1.02",
+    "eq=saturation=0.96:contrast=1.03",
+    "unsharp=5:5:0.25:5:5:0",
+    "eq=brightness=0.012:saturation=1.02",
+    "null",
+)
 
 
 def render_bible_video_chunked(
@@ -284,13 +294,14 @@ def render_bible_video_chunked(
         clip = work / f"bible_segment_{index:04d}.mp4"
         length = max(0.05, float(length))
         if is_video:
+            effect_filter = BIBLE_EFFECT_FILTERS[index % len(BIBLE_EFFECT_FILTERS)]
             command = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                 "-ss", f"{max(0.0, float(start)):.6f}", "-t", f"{length:.6f}",
                 "-i", source,
                 "-vf", (
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-                    f"crop={width}:{height},fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
+                    f"crop={width}:{height},{effect_filter},fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
                 ),
                 "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0",
                 "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
@@ -301,7 +312,8 @@ def render_bible_video_chunked(
             # enters instead of freezing on the last frame.
             render_length = length + BIBLE_TRANSITION_SECONDS
             motion = index % 4
-            progress = f"min(on/{max(1, round(render_length * fps))},1)"
+            render_frames = max(1, round(render_length * fps))
+            progress = f"min(on/{max(1, render_frames - 1)},1)"
             x_expression = (
                 f"(iw-iw/zoom)*{progress}" if motion == 0 else
                 f"(iw-iw/zoom)*(1-{progress})" if motion == 1 else
@@ -317,11 +329,12 @@ def render_bible_video_chunked(
                 "-i", source,
                 "-vf", (
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-                    f"crop={width}:{height},zoompan=z='min(1+0.20*on/{max(1, round(length * fps))},1.20)':"
-                    f"x='{x_expression}':y='{y_expression}':d={max(1, round(render_length * fps))}:"
+                    f"crop={width}:{height},{BIBLE_EFFECT_FILTERS[index % len(BIBLE_EFFECT_FILTERS)]},"
+                    f"zoompan=z='1+0.20*on/{max(1, render_frames - 1)}':"
+                    f"x='{x_expression}':y='{y_expression}':d={render_frames}:"
                     f"s={width}x{height}:fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
                 ),
-                "-frames:v", str(max(1, round(render_length * fps))),
+                "-frames:v", str(render_frames),
                 "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0",
                 "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
             ]
@@ -504,6 +517,7 @@ def build_bible_photo_video_ffmpeg_command(
     filters: list[str] = []
     for index in range(len(render_image_paths)):
         motion = index % 4
+        effect_filter = BIBLE_EFFECT_FILTERS[index % len(BIBLE_EFFECT_FILTERS)]
         progress = f"min(on/{total_frames},1)"
         x_expr = (
             f"(iw-iw/zoom)*{progress}" if motion == 0 else
@@ -522,19 +536,15 @@ def build_bible_photo_video_ffmpeg_command(
             f"[{index}:v]scale={width}:{height}:"
             f"force_original_aspect_ratio=increase:flags=lanczos,"
             f"crop={width}:{height},"
-            f"fps={fps},setsar=1,format=yuv420p,"
-            f"zoompan=z='min(1+0.17*on/{zoom_frames},1.20)':"
+            f"fps={fps},setsar=1,format=yuv420p,{effect_filter},"
+            f"zoompan=z='1+0.20*on/{max(1, zoom_frames - 1)}':"
             f"x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps={fps},"
             f"setpts=PTS-STARTPTS,fps={fps},settb=AVTB,format=yuv420p,fps={fps},settb=AVTB[v{index}]"
         )
 
     current = "v0"
-    # Keep most transitions as gentle fades/dissolves, with occasional
-    # directional movement so the slideshow still has some variation.
-    transition_order = [
-        "fade", "dissolve", "fade", "dissolve", "smoothleft", "fade",
-        "smoothright", "dissolve", "smoothup", "fade", "smoothdown",
-    ]
+    # Shuffle the full safe transition pool for varied but deterministic output.
+    transition_order = list(BIBLE_XFADE_TRANSITIONS)
     random.Random(len(image_paths) * 3571 + round(duration_seconds)).shuffle(transition_order)
     for index in range(1, len(render_image_paths)):
         transition = (
@@ -646,22 +656,21 @@ def build_bible_video_montage_ffmpeg_command(
             # Fill the 16:9 canvas at native scale and crop only excess edges.
             # Do not shrink the source into a padded mini-video or apply a
             # second zoom that hides the beginning and ending of the clip.
-            video_filter = f"{base},setpts=PTS-STARTPTS,fps={fps},settb=AVTB"
+            effect_filter = BIBLE_EFFECT_FILTERS[index % len(BIBLE_EFFECT_FILTERS)]
+            video_filter = f"{base},{effect_filter},setpts=PTS-STARTPTS,fps={fps},settb=AVTB"
         else:
             # Restore the slow Ken Burns motion for still Bible visuals.
             zoom_frames = max(1, round(float(length) * fps))
             video_filter = (
-                f"{base},zoompan=z='min(1+0.20*on/{zoom_frames},1.20)':"
+                f"{base},{BIBLE_EFFECT_FILTERS[index % len(BIBLE_EFFECT_FILTERS)]},"
+                f"zoompan=z='1+0.20*on/{max(1, zoom_frames - 1)}':"
                 f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
                 f"d=1:s={width}x{height}:fps={fps},setpts=PTS-STARTPTS,fps={fps},settb=AVTB"
             )
         filters.append(f"{video_filter}[{label}]")
     # Use long, calm crossfades instead of concat's hard cuts. The duration is
     # capped per pair so a short final segment remains valid.
-    transition_order = [
-        "fade", "dissolve", "fade", "dissolve", "smoothleft", "fade",
-        "smoothright", "dissolve", "smoothup", "fade", "smoothdown",
-    ]
+    transition_order = list(BIBLE_XFADE_TRANSITIONS)
     random.Random(len(segments) * 3571 + round(duration_seconds)).shuffle(transition_order)
     current = "seg0"
     running_duration = segment_lengths[0]

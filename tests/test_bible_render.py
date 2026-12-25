@@ -83,7 +83,7 @@ class BibleRenderCommandTests(unittest.TestCase):
             transition_picker=lambda choices: "dissolve",
         )
         graph = command[command.index("-filter_complex") + 1]
-        self.assertIn("zoompan=z='min(1+0.17*on/432,1.20)'", graph)
+        self.assertIn("zoompan=z='1+0.20*on/431'", graph)
         self.assertIn("xfade=transition=dissolve:duration=5.000000", graph)
         self.assertNotIn("sidechaincompress", graph)
         self.assertIn("[voicemix][music]amix=inputs=2", graph)
@@ -106,7 +106,9 @@ class BibleRenderCommandTests(unittest.TestCase):
         self.assertGreater(command.count("one.jpg"), 1)
         output_duration_index = command.index("-t", command.index("-filter_complex"))
         self.assertEqual(command[output_duration_index + 1], "903.000000")
-        self.assertEqual(set(BIBLE_XFADE_TRANSITIONS), {"fade", "dissolve", "smoothleft", "smoothright", "smoothup", "smoothdown"})
+        self.assertGreaterEqual(len(BIBLE_XFADE_TRANSITIONS), 18)
+        self.assertIn("wipeleft", BIBLE_XFADE_TRANSITIONS)
+        self.assertIn("circleopen", BIBLE_XFADE_TRANSITIONS)
 
     def test_rejects_empty_images_or_invalid_audio_levels(self):
         with self.assertRaises(ValueError):
