@@ -36,8 +36,8 @@ from video_enhancer import build_enhance_filter, strip_metadata_flags
 from visual_matcher import build_visual_plan
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-MIN_BIBLE_VISUAL_SECONDS = 6.0
-MAX_BIBLE_VISUAL_HOLD_SECONDS = 7.0
+MIN_BIBLE_VISUAL_SECONDS = 7.0
+MAX_BIBLE_VISUAL_HOLD_SECONDS = 8.0
 
 
 def report_progress(percent: int, message: str) -> None:
