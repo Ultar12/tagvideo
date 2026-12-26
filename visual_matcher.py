@@ -214,9 +214,10 @@ def build_visual_plan(
 ) -> list[dict[str, Any]]:
     """Select narration-matched visuals on contiguous 6–7.5-second slots.
 
-    Strict Bible renders set ``require_semantic_match=True`` so missing model
-    inference or a weak image/text match raises an error instead of silently
-    substituting a merely high-quality but unrelated upload.
+    Strict Bible renders set ``require_semantic_match=True`` so confident
+    narration matches are preferred. If a slot has no confident match, the
+    renderer uses a deterministic random fallback, preferring visuals that do
+    not appear to contain people, rather than stopping the whole render.
     """
     duration = max(0.1, _safe_float(duration_seconds, 0.1))
     paths = [
@@ -234,6 +235,7 @@ def build_visual_plan(
     slots = _slot_queries(cue_list, duration, slot_count)
     quality = {path: _image_quality(path) for path in paths}
     semantic: list[dict[str, float]] = []
+    nonhuman_scores: dict[str, float] = {}
     model_error = None
     images: list[Image.Image] = []
 
@@ -264,6 +266,22 @@ def build_visual_plan(
             ),
             dtype=float,
         )
+        nonhuman_vectors = np.asarray(
+            model.encode(
+                [
+                    "a photograph of a scene with no people or human figures",
+                    "a photograph containing people or human figures",
+                ],
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            ),
+            dtype=float,
+        )
+        human_axis = nonhuman_vectors[0] - nonhuman_vectors[1]
+        nonhuman_scores = dict(
+            zip(usable_paths, (image_vectors @ human_axis).reshape(-1).tolist())
+        )
         semantic = [
             dict(zip(usable_paths, (image_vectors @ text_vector).reshape(-1).tolist()))
             for text_vector in text_vectors
@@ -271,11 +289,9 @@ def build_visual_plan(
     except Exception as exc:
         model_error = str(exc)
         logger.warning("Semantic visual matching unavailable: %s", exc)
-        if require_semantic_match:
-            raise RuntimeError(
-                "Bible image study could not verify narration-to-image matches; "
-                f"render stopped rather than using unverified visuals. Matcher error: {model_error[:300]}"
-            ) from exc
+        # A matcher outage must not prevent an otherwise renderable video. The
+        # caller still receives a complete slot plan and can inspect the
+        # matcher_error metadata on each fallback entry.
         semantic = [{} for _ in slots]
     finally:
         for image in images:
@@ -299,21 +315,29 @@ def build_visual_plan(
         for slot_index, selected in enumerate(selected_paths):
             match_score = semantic[slot_index].get(selected, -1.0)
             if require_semantic_match and match_score < threshold:
-                start, end, _ = slots[slot_index]
-                raise RuntimeError(
-                    f"Bible image study found no confident visual match for narration at "
-                    f"{start:.1f}–{end:.1f}s (best assigned similarity {match_score:.3f}, "
-                    f"required {threshold:.3f}). Upload an image that depicts that narrated scene."
+                # Keep confident slots intact, but replace only this weak
+                # assignment with a random non-human candidate.
+                candidates = sorted(
+                    paths,
+                    key=lambda path: nonhuman_scores.get(path, 0.0),
+                    reverse=True,
                 )
+                best_score = nonhuman_scores.get(candidates[0], 0.0)
+                nonhuman_candidates = [
+                    path for path in candidates
+                    if nonhuman_scores.get(path, 0.0) >= best_score - 1e-9
+                ]
+                selected_paths[slot_index] = rng_choice(nonhuman_candidates, rng_seed, slot_index)
     else:
-        if require_semantic_match:
-            raise RuntimeError("Bible image study has no semantic image/text scores to verify.")
-        # Compatibility mode is only for non-Bible callers/tests. It is not
-        # used by production Bible jobs, which require semantic verification.
+        # If matching is unavailable, use the same non-human-preferred random
+        # fallback. This keeps narration timing intact without failing render.
         selected_paths = []
+        candidates = sorted(
+            paths,
+            key=lambda path: nonhuman_scores.get(path, 0.0),
+            reverse=True,
+        )
         for slot_index in range(len(slots)):
-            unused = [path for path in paths if path not in selected_paths]
-            candidates = unused or paths
             selected_paths.append(rng_choice(candidates, rng_seed, slot_index))
 
     plan = []

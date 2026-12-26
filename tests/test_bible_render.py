@@ -208,16 +208,45 @@ class BibleRenderCommandTests(unittest.TestCase):
             self.assertEqual([entry["media"] for entry in plan], ["matching.jpg", "matching.jpg"])
             self.assertTrue(all(entry["matched"] for entry in plan))
 
-    def test_bible_strict_mode_does_not_fall_back_when_matcher_is_unavailable(self):
+    def test_bible_strict_mode_uses_random_fallback_when_matcher_is_unavailable(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-strict-match-") as temp_dir:
             image = Path(temp_dir) / "one.jpg"
             Image.new("RGB", (320, 320), "red").save(image)
             with patch("visual_matcher._get_model", side_effect=RuntimeError("model offline")):
-                with self.assertRaisesRegex(RuntimeError, "stopped rather than using unverified visuals"):
-                    build_visual_plan(
-                        [str(image)], [{"start": 0, "end": 12, "text": "Daniel walks"}],
-                        duration_seconds=12, require_semantic_match=True,
-                    )
+                plan = build_visual_plan(
+                    [str(image)], [{"start": 0, "end": 12, "text": "Daniel walks"}],
+                    duration_seconds=12, require_semantic_match=True,
+                )
+            self.assertEqual([entry["media"] for entry in plan], ["one.jpg", "one.jpg"])
+            self.assertTrue(all(entry["matched"] is False for entry in plan))
+            self.assertTrue(all("matcher_error" in entry for entry in plan))
+
+    def test_weak_matches_use_nonhuman_preferred_fallback(self):
+        class WeakClip:
+            def encode(self, items, **kwargs):
+                if isinstance(items[0], Image.Image):
+                    return np.asarray([
+                        [0.0, 1.0] if image.convert("RGB").getpixel((0, 0))[2] > 200 else [1.0, 0.0]
+                        for image in items
+                    ])
+                if "no people" in items[0]:
+                    return np.asarray([[1.0, 0.0], [0.0, 1.0]])
+                return np.asarray([[-1.0, 0.0] for _ in items])
+
+        with tempfile.TemporaryDirectory(prefix="tagvideo-fallback-") as temp_dir:
+            root = Path(temp_dir)
+            scenic = root / "scenic.jpg"
+            person = root / "person.jpg"
+            Image.new("RGB", (320, 320), "green").save(scenic)
+            Image.new("RGB", (320, 320), "blue").save(person)
+            with patch("visual_matcher._get_model", return_value=WeakClip()):
+                plan = build_visual_plan(
+                    [str(person), str(scenic)],
+                    [{"start": 0, "end": 12, "text": "unrelated narration"}],
+                    duration_seconds=12, seed=3, require_semantic_match=True,
+                )
+            self.assertEqual([entry["media"] for entry in plan], ["scenic.jpg", "scenic.jpg"])
+            self.assertTrue(all(entry["matched"] is False for entry in plan))
 
     def test_command_has_slow_motion_calm_transitions_and_ducked_mix(self):
         command = build_bible_photo_video_ffmpeg_command(
