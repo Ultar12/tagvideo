@@ -353,15 +353,11 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         if not voiceover_path.is_file() or not background_music_path.is_file():
             raise RuntimeError("The uploaded voiceover or background music file is missing.")
         raw_voiceover_duration = probe_media_duration(str(voiceover_path))
-        # Bible videos start where the sound is first heard, not at a fixed
-        # skip: drop leading silence from the narration timeline and shift
-        # every cue/visual timestamp onto the trimmed timeline.
-        voiceover_start = detect_first_audible_start(
-            str(voiceover_path), total_duration=raw_voiceover_duration
-        )
-        if raw_voiceover_duration - voiceover_start <= 0.5:
-            voiceover_start = 0.0
-        voiceover_duration = max(0.1, raw_voiceover_duration - voiceover_start)
+        # Preserve the supplied voiceover from 0:00. Do not automatically
+        # trim leading silence: it can contain the opening breath, first word,
+        # or intentional timing that must remain aligned with the visuals.
+        voiceover_start = 0.0
+        voiceover_duration = max(0.1, raw_voiceover_duration)
         maximum_duration = max(1.0, float(options.get("max_output_seconds", 1800.0)))
         if voiceover_duration > maximum_duration:
             raise RuntimeError(
