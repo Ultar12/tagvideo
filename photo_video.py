@@ -263,6 +263,7 @@ def render_bible_video_chunked(
     fps: int = 24,
     progress_callback: Callable[[int, str], None] | None = None,
     voiceover_start_seconds: float = 0.0,
+    music_trim_start_seconds: float = 0.0,
 ) -> None:
     """Render Bible visuals in bounded-memory chunks instead of one huge xfade graph.
 
@@ -417,19 +418,23 @@ def render_bible_video_chunked(
 
     escaped_subtitle = _escape_filter_path(subtitle_path)
     total = duration_seconds + music_tail_seconds
-    # Preserve the complete voiceover timeline. Background music starts
-    # normally at 0:00 and is not held or delayed.
+    # Preserve the complete voiceover timeline. The music source may have a
+    # silent lead-in; remove only that source silence, then restart music at 0.
     voice_start = max(0.0, float(voiceover_start_seconds or 0.0))
     if voice_start >= duration_seconds:
         voice_start = 0.0
+    music_trim_start = max(0.0, float(music_trim_start_seconds or 0.0))
+    if music_trim_start >= total:
+        music_trim_start = 0.0
     voice_trim = f"atrim=start={voice_start:.6f}," if voice_start > 0 else ""
     voice_delay = f"adelay={int(round(voice_start * 1000))}:all=1," if voice_start > 0 else ""
+    music_trim = f"atrim=start={music_trim_start:.6f},asetpts=PTS-STARTPTS," if music_trim_start > 0 else ""
     audio_graph = (
         "[1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"{voice_trim}volume={voice_volume:.4f},atrim=duration={duration_seconds:.6f},"
         f"{voice_delay}asetpts=PTS-STARTPTS[voice];"
         "[2:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        f"volume={music_volume:.4f},atrim=duration={total:.6f},"
+        f"{music_trim}volume={music_volume:.4f},atrim=duration={total:.6f},"
         f"afade=t=out:st={duration_seconds:.6f}:d={music_tail_seconds:.6f}[music];"
         "[voice][music]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
         "alimiter=limit=0.95[aout]"
