@@ -263,6 +263,7 @@ def render_bible_video_chunked(
     fps: int = 24,
     progress_callback: Callable[[int, str], None] | None = None,
     voiceover_start_seconds: float = 0.0,
+    music_start_seconds: float = 0.0,
 ) -> None:
     """Render Bible visuals in bounded-memory chunks instead of one huge xfade graph.
 
@@ -417,13 +418,14 @@ def render_bible_video_chunked(
 
     escaped_subtitle = _escape_filter_path(subtitle_path)
     total = duration_seconds + music_tail_seconds
-    # Align the voiceover to its first audible sound. The source voice is
-    # trimmed from that point, then delayed back onto the output timeline so
-    # visuals and subtitles (built on the trimmed timeline) stay in sync
-    # while leading silence no longer delays the opening.
+    # Voiceover and music have independent starts. The voiceover stays intact;
+    # only the background music is delayed until the first audible narration.
     voice_start = max(0.0, float(voiceover_start_seconds or 0.0))
     if voice_start >= duration_seconds:
         voice_start = 0.0
+    music_start = max(0.0, float(music_start_seconds or 0.0))
+    if music_start >= duration_seconds:
+        music_start = 0.0
     voice_trim = f"atrim=start={voice_start:.6f}," if voice_start > 0 else ""
     voice_delay = f"adelay={int(round(voice_start * 1000))}:all=1," if voice_start > 0 else ""
     audio_graph = (
@@ -431,7 +433,8 @@ def render_bible_video_chunked(
         f"{voice_trim}volume={voice_volume:.4f},atrim=duration={duration_seconds:.6f},"
         f"{voice_delay}asetpts=PTS-STARTPTS[voice];"
         "[2:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        f"volume={music_volume:.4f},atrim=duration={total:.6f},"
+        f"volume={music_volume:.4f},{f'adelay={int(round(music_start * 1000))}:all=1,' if music_start > 0 else ''}"
+        f"atrim=duration={total:.6f},"
         f"afade=t=out:st={duration_seconds:.6f}:d={music_tail_seconds:.6f}[music];"
         "[voice][music]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
         "alimiter=limit=0.95[aout]"
