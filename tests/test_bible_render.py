@@ -86,7 +86,7 @@ class BibleRenderCommandTests(unittest.TestCase):
             self.assertTrue(all(6.0 <= segment[2] <= 7.5 for segment in segments))
             self.assertEqual(sum(segment[2] for segment in segments), 12.0)
 
-    def test_unused_uploads_fill_remaining_slots_before_repeats(self):
+    def test_unmatched_uploads_do_not_fill_visual_plan_gaps(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-unique-slots-") as temp_dir:
             root = Path(temp_dir)
             names = [f"image-{index}.jpg" for index in range(5)]
@@ -101,7 +101,7 @@ class BibleRenderCommandTests(unittest.TestCase):
                 root, plan_path.name, [str(root / name) for name in names], 30,
             )
             selected = [Path(segment[0]).name for segment in segments]
-            self.assertEqual(selected[:5], names)
+            self.assertEqual(selected, [names[0]] * 4)
             self.assertTrue(all(6.0 <= segment[2] <= 7.5 for segment in segments))
 
     def test_28_seconds_with_four_stills_is_four_contiguous_seven_second_holds(self):
@@ -114,14 +114,15 @@ class BibleRenderCommandTests(unittest.TestCase):
             self.assertAlmostEqual(previous[1], current[0])
 
     def test_reference_80_scene_timeline_has_no_12_second_final_still(self):
-        self.assertEqual(choose_visual_slot_count(565, 80), 80)
-        slots = visual_slot_timeline(565, 80)
+        self.assertEqual(choose_visual_slot_count(565), 81)
+        slots = visual_slot_timeline(565)
+        self.assertEqual(len(slots), 81)
         self.assertTrue(all(6.0 <= end - start <= 7.5 for start, end in slots))
         self.assertAlmostEqual(slots[-1][1], 565.0)
 
     def test_infeasible_narration_duration_is_rejected_instead_of_shortening_final_still(self):
         with self.assertRaisesRegex(ValueError, "cannot be divided"):
-            choose_visual_slot_count(16, 3)
+            choose_visual_slot_count(16)
         with self.assertRaisesRegex(ValueError, "6–7.5"):
             visual_slot_timeline(16)
 
@@ -178,6 +179,34 @@ class BibleRenderCommandTests(unittest.TestCase):
             self.assertEqual([entry["media"] for entry in ordered_plan], ["red.jpg", "blue.jpg"])
             self.assertTrue(all(entry["matched"] for entry in plan))
             self.assertTrue(all(6.0 <= entry["end"] - entry["start"] <= 7.5 for entry in plan))
+
+    def test_unmatched_upload_is_skipped_and_best_matching_still_can_repeat(self):
+        class RedSceneClip:
+            def encode(self, items, **kwargs):
+                if isinstance(items[0], Image.Image):
+                    return np.asarray([
+                        [1.0, 0.0] if image.convert("RGB").getpixel((0, 0))[0] > 200 else [0.0, 1.0]
+                        for image in items
+                    ])
+                return np.asarray([[1.0, 0.0] for _ in items])
+
+        with tempfile.TemporaryDirectory(prefix="tagvideo-unused-visual-") as temp_dir:
+            root = Path(temp_dir)
+            matching = root / "matching.jpg"
+            unrelated = root / "unrelated.jpg"
+            Image.new("RGB", (320, 320), (255, 0, 0)).save(matching)
+            Image.new("RGB", (320, 320), (0, 0, 255)).save(unrelated)
+            cues = [
+                {"start": 0.0, "end": 6.0, "text": "red scene"},
+                {"start": 6.0, "end": 12.0, "text": "red scene continues"},
+            ]
+            with patch("visual_matcher._get_model", return_value=RedSceneClip()):
+                plan = build_visual_plan(
+                    [str(matching), str(unrelated)], cues, duration_seconds=12,
+                    require_semantic_match=True,
+                )
+            self.assertEqual([entry["media"] for entry in plan], ["matching.jpg", "matching.jpg"])
+            self.assertTrue(all(entry["matched"] for entry in plan))
 
     def test_bible_strict_mode_does_not_fall_back_when_matcher_is_unavailable(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-strict-match-") as temp_dir:

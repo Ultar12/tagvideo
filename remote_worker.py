@@ -213,14 +213,9 @@ def load_visual_plan(
     if not planned:
         raise RuntimeError("The visual matching plan did not contain usable visuals.")
 
-    plan_count = choose_visual_slot_count(duration, len(planned))
-    if plan_count == len(planned):
-        slot_count = plan_count
-    else:
-        slot_count = choose_visual_slot_count(duration, len(media_paths) or len(planned))
+    slot_count = choose_visual_slot_count(duration)
     timeline = visual_slot_timeline(duration, slot_count)
     segments: list[tuple[str, float, float, bool]] = []
-    used_paths: set[str] = set()
     for start, end in timeline:
         # Pick the plan entry that best covers the slot midpoint/interval. Do
         # not replace a semantic match with an arbitrary unused upload.
@@ -233,16 +228,10 @@ def load_visual_plan(
         if overlaps:
             _, _, (path, _, _, is_video) = max(overlaps, key=lambda candidate: (candidate[0], -candidate[1]))
         else:
-            unused = [path for path in media_paths if path not in used_paths]
-            if unused:
-                path = unused[0]
-                is_video = Path(path).suffix.lower() not in IMAGE_EXTS
-            else:
-                midpoint = (start + end) / 2
-                nearest = min(planned, key=lambda item: abs((item[1] + item[2]) / 2 - midpoint))
-                path, _, _, is_video = nearest
+            midpoint = (start + end) / 2
+            nearest = min(planned, key=lambda item: abs((item[1] + item[2]) / 2 - midpoint))
+            path, _, _, is_video = nearest
         segments.append((path, 0.0, end - start, is_video))
-        used_paths.add(path)
     return segments
 
 

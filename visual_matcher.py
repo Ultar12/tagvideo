@@ -40,8 +40,8 @@ def _minimum_score() -> float:
         return DEFAULT_MIN_SCORE
 
 
-def choose_visual_slot_count(duration_seconds: float, preferred_count: int = 0) -> int:
-    """Choose a count whose evenly distributed holds are all 6–7.5 seconds."""
+def choose_visual_slot_count(duration_seconds: float) -> int:
+    """Choose the number of stills from narration length, never upload count."""
     duration = _safe_float(duration_seconds, 0.0)
     if duration <= 0:
         raise ValueError("Narration duration must be positive for Bible visual matching.")
@@ -56,9 +56,6 @@ def choose_visual_slot_count(duration_seconds: float, preferred_count: int = 0) 
         minimum_count,
         min(maximum_count, int(round(duration / TARGET_VISUAL_SLOT_SECONDS))),
     )
-    preferred = int(preferred_count or 0)
-    if minimum_count <= preferred <= maximum_count:
-        return preferred
     return target_count
 
 
@@ -191,18 +188,20 @@ def _global_assignment(
 ) -> list[str]:
     """Maximize total semantic match across all slots instead of greedy reassignment."""
     slot_count = len(semantic)
-    repeated_paths = paths * max(1, math.ceil(slot_count / max(1, len(paths))))
-    if len(repeated_paths) < slot_count:
-        repeated_paths *= math.ceil(slot_count / max(1, len(repeated_paths)))
+    repeat_count = max(2, math.ceil(slot_count / max(1, len(paths))))
+    candidates = [(path, repeat_index) for repeat_index in range(repeat_count) for path in paths]
     scores = np.asarray(
         [
-            [semantic[slot].get(path, -1.0) + 0.01 * quality.get(path, 0.5) for path in repeated_paths]
+            [
+                semantic[slot].get(path, -1.0) + 0.01 * quality.get(path, 0.5) - 0.04 * repeat_index
+                for path, repeat_index in candidates
+            ]
             for slot in range(slot_count)
         ],
         dtype=float,
     )
     columns = _minimum_cost_assignment(-scores)
-    return [repeated_paths[column] for column in columns]
+    return [candidates[column][0] for column in columns]
 
 
 def build_visual_plan(
@@ -231,7 +230,7 @@ def build_visual_plan(
     cue_list = _normalise_cues(cues, duration)
     if require_semantic_match and not cue_list:
         raise RuntimeError("Bible image study cannot verify scene alignment because narration cues are empty.")
-    slot_count = choose_visual_slot_count(duration, len(paths))
+    slot_count = choose_visual_slot_count(duration)
     slots = _slot_queries(cue_list, duration, slot_count)
     quality = {path: _image_quality(path) for path in paths}
     semantic: list[dict[str, float]] = []
