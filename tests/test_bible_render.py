@@ -84,7 +84,7 @@ class BibleRenderCommandTests(unittest.TestCase):
         )
         graph = command[command.index("-filter_complex") + 1]
         self.assertIn("zoompan=z='1+0.20*on/431'", graph)
-        self.assertIn("xfade=transition=dissolve:duration=7.941176", graph)
+        self.assertIn("xfade=transition=dissolve:duration=5.000000", graph)
         self.assertNotIn("sidechaincompress", graph)
         self.assertIn("[voicemix][music]amix=inputs=2", graph)
         self.assertIn("volume=1.0800", graph)
