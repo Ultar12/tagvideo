@@ -105,7 +105,7 @@ class BibleRenderCommandTests(unittest.TestCase):
         self.assertGreater(command.count("one.jpg"), 1)
         output_duration_index = command.index("-t", command.index("-filter_complex"))
         self.assertEqual(command[output_duration_index + 1], "903.000000")
-        self.assertEqual(BIBLE_XFADE_TRANSITIONS, ("fade",))
+        self.assertEqual(BIBLE_XFADE_TRANSITIONS, ("fade", "fadeblack", "fadewhite", "dissolve"))
 
     def test_rejects_empty_images_or_invalid_audio_levels(self):
         with self.assertRaises(ValueError):
