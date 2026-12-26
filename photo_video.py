@@ -292,14 +292,18 @@ def render_bible_video_chunked(
         clip = work / f"bible_segment_{index:04d}.mp4"
         length = max(0.05, float(length))
         if is_video:
+            # Give video segments the same motion tail as stills so a short
+            # narration cue cannot force FFmpeg to shorten the next dissolve.
+            render_length = length + BIBLE_TRANSITION_SECONDS
             effect_filter = BIBLE_EFFECT_FILTERS[index % len(BIBLE_EFFECT_FILTERS)]
             command = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                "-ss", f"{max(0.0, float(start)):.6f}", "-t", f"{length:.6f}",
+                "-ss", f"{max(0.0, float(start)):.6f}", "-t", f"{render_length:.6f}",
                 "-i", source,
                 "-vf", (
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-                    f"crop={width}:{height},{effect_filter},fps={fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"
+                    f"crop={width}:{height},{effect_filter},fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
+                    f"tpad=stop_mode=clone:stop_duration={BIBLE_TRANSITION_SECONDS:.3f},format=yuv420p"
                 ),
                 "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0",
                 "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
@@ -373,7 +377,9 @@ def render_bible_video_chunked(
             # while still starting at the narration boundary.
             # Keep the first still fully readable for its complete hold, then
             # use a slow overlap while both stills continue their zoom motion.
-            transition_duration = min(BIBLE_TRANSITION_SECONDS, second_duration)
+            # Every boundary uses the full calm Bible dissolve. Each source
+            # has a rendered tail, so a short narration cue never shortens it.
+            transition_duration = BIBLE_TRANSITION_SECONDS
             transition = BIBLE_XFADE_TRANSITIONS[completed_merges % len(BIBLE_XFADE_TRANSITIONS)]
             joined = work / f"bible_joined_r{round_index:02d}_{pair_index // 2:04d}.mp4"
             run([
