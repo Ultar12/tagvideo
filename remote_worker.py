@@ -38,8 +38,8 @@ from visual_matcher import build_visual_plan
 from video_dimensions import get_dimensions_for_aspect, probe_media_dimensions
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-MIN_BIBLE_VISUAL_SECONDS = 7.0
-MAX_BIBLE_VISUAL_HOLD_SECONDS = 8.0
+MIN_BIBLE_VISUAL_SECONDS = 6.0
+MAX_BIBLE_VISUAL_HOLD_SECONDS = 6.0
 
 
 def report_progress(percent: int, message: str) -> None:
