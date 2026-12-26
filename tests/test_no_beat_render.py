@@ -66,7 +66,7 @@ class NoBeatRenderTests(unittest.TestCase):
             self.assertEqual(probe.call_args_list[0].args[0], str(temp / "source.mp4"))
             self.assertEqual(probe.call_args_list[1].args[0], str(temp / "music.mp3"))
 
-    def test_worker_routes_photo_album_to_full_length_static_slideshow(self):
+    def test_worker_routes_photo_album_to_full_length_animated_slideshow(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-no-beat-photos-") as temp_dir:
             temp = Path(temp_dir)
             (temp / "photo.jpg").write_bytes(b"photo")
@@ -89,32 +89,29 @@ class NoBeatRenderTests(unittest.TestCase):
             command = ffmpeg.call_args.args[0]
             joined = " ".join(command)
             probe.assert_called_once_with(str(temp / "music.mp3"))
-            self.assertNotIn("zoompan", joined)
-            self.assertNotIn("xfade", joined)
+            self.assertIn("zoompan", joined)
+            self.assertIn("xfade=transition=fade", joined)
             self.assertNotIn("-stream_loop", command)
             self.assertEqual(command.count("21.125000"), 2)
             self.assertIn("2:a:0", command)
             self.assertIn("1440:2560", joined)
-            self.assertIn("force_original_aspect_ratio=decrease", joined)
-            self.assertIn("pad=1440:2560", joined)
-            self.assertNotIn("crop=", joined)
+            self.assertIn("force_original_aspect_ratio=increase", joined)
+            self.assertIn("crop=1440:2560", joined)
             self.assertIn("-profile:v main", joined)
             self.assertIn("-ac 2", joined)
             self.assertIn("-shortest", command)
 
-    def test_static_photo_audio_command_has_no_zoom_or_transition_effects(self):
+    def test_photo_audio_command_has_slow_zoom_and_fade_transitions(self):
         with patch("remote_worker.probe_media_duration", return_value=18.0):
             command = build_static_photo_audio_command(
-                ["photo.jpg"], "output.mp4", audio_path="voice.wav", width=1440, height=2560
+                ["photo.jpg", "photo2.jpg"], "output.mp4", audio_path="voice.wav", width=1440, height=2560
             )
         joined = " ".join(command)
-        self.assertIn("18.250000", command)
-        self.assertNotIn("zoompan", joined)
-        self.assertNotIn("xfade", joined)
+        self.assertIn("9.125000", command)
+        self.assertIn("zoompan=z='1+0.06*on/273'", joined)
+        self.assertIn("xfade=transition=fade:duration=1.500:offset=7.625000", joined)
         self.assertNotIn("-stream_loop", command)
         self.assertIn("1440:2560", joined)
-        self.assertIn("pad=1440:2560", joined)
-        self.assertNotIn("crop=", joined)
         self.assertIn("-profile:v main", joined)
 
     def test_continuous_video_source_audio_is_preserved_without_music(self):

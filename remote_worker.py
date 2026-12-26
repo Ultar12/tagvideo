@@ -254,7 +254,7 @@ def build_static_photo_audio_command(
     height: int = 1080,
     fps: int = 30,
 ) -> list[str]:
-    """Render still photos without motion/effects and keep the full audio track."""
+    """Render a calm photo slideshow with very slow motion and fade transitions."""
     if not image_paths:
         raise ValueError("At least one photo is required for a slideshow.")
     total_duration = probe_media_duration(audio_path) if audio_path else max(1.0, float(seconds_per_photo)) * len(image_paths)
@@ -271,18 +271,36 @@ def build_static_photo_audio_command(
         command.extend(["-i", audio_path])
 
     filters = []
+    transition_seconds = min(1.5, max(0.25, segment_duration * 0.35))
+    zoom_frames = max(1, round(segment_duration * fps) - 1)
+    progress = f"min(on/{zoom_frames},1)"
+    eased = f"(({progress})*({progress})*(3-2*({progress})))"
     for index in range(len(image_paths)):
-        filters.append(
-            f"[{index}:v]scale={int(width)}:{int(height)}:force_original_aspect_ratio=decrease:flags=lanczos,"
-            f"pad={int(width)}:{int(height)}:(ow-iw)/2:(oh-ih)/2:color=black,"
-            f"setsar=1,fps={int(fps)},format=yuv420p,setpts=PTS-STARTPTS[v{index}]"
+        motion = index % 4
+        x_expression = (
+            f"(iw-iw/zoom)*{eased}" if motion in (0, 2) else
+            f"(iw-iw/zoom)*(1-{eased})"
         )
-    if len(image_paths) == 1:
-        video_label = "v0"
-    else:
-        concat_inputs = "".join(f"[v{index}]" for index in range(len(image_paths)))
-        filters.append(f"{concat_inputs}concat=n={len(image_paths)}:v=1:a=0[vout]")
-        video_label = "vout"
+        y_expression = (
+            f"(ih-ih/zoom)*{eased}" if motion in (0, 1) else
+            f"(ih-ih/zoom)*(1-{eased})"
+        )
+        filters.append(
+            f"[{index}:v]scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={int(width)}:{int(height)},setsar=1,fps={int(fps)},format=yuv420p,"
+            f"zoompan=z='1+0.06*on/{zoom_frames}':x='{x_expression}':y='{y_expression}':"
+            f"d=1:s={int(width)}x{int(height)}:fps={int(fps)},setpts=PTS-STARTPTS[v{index}]"
+        )
+    video_label = "v0"
+    for index in range(1, len(image_paths)):
+        next_label = f"joined{index}"
+        offset = (segment_duration - transition_seconds) * index
+        filters.append(
+            f"[{video_label}][v{index}]xfade=transition="
+            f"{('fade', 'fadeblack', 'fadewhite', 'dissolve')[(index - 1) % 4]}:"
+            f"duration={transition_seconds:.3f}:offset={offset:.6f}[{next_label}]"
+        )
+        video_label = next_label
     if subtitle_path:
         escaped = str(subtitle_path).replace("\\", "\\\\")
         for char in (":", ",", "'", "[", "]"):
