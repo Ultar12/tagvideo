@@ -34,12 +34,18 @@ from photo_video import (
     render_bible_video_chunked,
 )
 from video_enhancer import build_enhance_filter, strip_metadata_flags
-from visual_matcher import build_visual_plan
+from visual_matcher import (
+    MAX_VISUAL_SLOT_SECONDS,
+    MIN_VISUAL_SLOT_SECONDS,
+    build_visual_plan,
+    choose_visual_slot_count,
+    visual_slot_timeline,
+)
 from video_dimensions import get_dimensions_for_aspect, probe_media_dimensions
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-MIN_BIBLE_VISUAL_SECONDS = 6.0
-MAX_BIBLE_VISUAL_HOLD_SECONDS = 6.0
+MIN_BIBLE_VISUAL_SECONDS = MIN_VISUAL_SLOT_SECONDS
+MAX_BIBLE_VISUAL_HOLD_SECONDS = MAX_VISUAL_SLOT_SECONDS
 HVID_AUDIO_FILTER = (
     "equalizer=f=100:t=q:w=1:g=1.5,equalizer=f=3500:t=q:w=1:g=1.2,"
     "acompressor=threshold=-20dB:ratio=2:attack=20:release=250:makeup=1dB,"
@@ -166,15 +172,15 @@ def probe_media_duration(media_path: str) -> float:
     return duration
 
 
-def load_visual_plan(job_dir: Path, plan_name: str, media_paths: list[str], duration: float) -> list[tuple[str, float, float, bool]]:
-    """Convert TG_TAG's matched timeline into renderer segments safely.
-
-    The narration cue timeline remains untouched, but visual changes are
-    rate-limited to a deterministic random hold between seven and eight
-    seconds. Every uploaded visual is consumed at most once before a repeat is
-    permitted, even when the cue plan contains fewer entries than the video
-    needs. Subtitles and the voiceover still use their original timestamps.
-    """
+def load_visual_plan(
+    job_dir: Path,
+    plan_name: str,
+    media_paths: list[str],
+    duration: float,
+    *,
+    timeline_offset: float = 0.0,
+) -> list[tuple[str, float, float, bool]]:
+    """Fit matched scene assignments to a complete, 6–7.5-second timeline."""
     plan_path = job_dir / plan_name
     if not plan_path.is_file():
         return []
@@ -193,8 +199,10 @@ def load_visual_plan(job_dir: Path, plan_name: str, media_paths: list[str], dura
         if not path:
             continue
         try:
-            start = max(0.0, float(entry.get("start", 0.0)))
-            end = min(float(duration), float(entry.get("end", start)))
+            source_start = float(entry.get("start", 0.0))
+            source_end = float(entry.get("end", source_start))
+            start = max(0.0, source_start - timeline_offset)
+            end = min(float(duration), source_end - timeline_offset)
         except (TypeError, ValueError):
             continue
         length = end - start
@@ -205,55 +213,36 @@ def load_visual_plan(job_dir: Path, plan_name: str, media_paths: list[str], dura
     if not planned:
         raise RuntimeError("The visual matching plan did not contain usable visuals.")
 
-    # Extend each short selected visual to a deterministic random duration in
-    # the 5–7 second range, consuming any neighboring cue ranges that fall
-    # inside that hold. This changes only the visual-change schedule; the
-    # voiceover and ASS subtitle timings continue to use the original timeline.
+    plan_count = choose_visual_slot_count(duration, len(planned))
+    if plan_count == len(planned):
+        slot_count = plan_count
+    else:
+        slot_count = choose_visual_slot_count(duration, len(media_paths) or len(planned))
+    timeline = visual_slot_timeline(duration, slot_count)
     segments: list[tuple[str, float, float, bool]] = []
     used_paths: set[str] = set()
-    cursor = 0.0
-    index = 0
-    hold_rng = random.Random(len(planned) * 7919 + round(duration * 100))
-    while index < len(planned) and cursor < duration - 0.05:
-        path, start, end, is_video = planned[index]
-        start = max(cursor, start)
-        if start >= duration - 0.05:
-            break
-        # The semantic matcher may repeat a cue after exhausting its own
-        # candidate list. Prefer an uploaded visual that has not appeared in
-        # the rendered timeline yet, so the available unique slots are used
-        # before any repeat is introduced.
-        if path in used_paths:
-            unused = [candidate for candidate in media_paths if candidate not in used_paths]
+    for start, end in timeline:
+        # Pick the plan entry that best covers the slot midpoint/interval. Do
+        # not replace a semantic match with an arbitrary unused upload.
+        overlaps = []
+        for index, item in enumerate(planned):
+            _, item_start, item_end, _ = item
+            overlap = max(0.0, min(end, item_end) - max(start, item_start))
+            if overlap > 0:
+                overlaps.append((overlap, index, item))
+        if overlaps:
+            _, _, (path, _, _, is_video) = max(overlaps, key=lambda candidate: (candidate[0], -candidate[1]))
+        else:
+            unused = [path for path in media_paths if path not in used_paths]
             if unused:
                 path = unused[0]
                 is_video = Path(path).suffix.lower() not in IMAGE_EXTS
-        target_hold = hold_rng.uniform(MIN_BIBLE_VISUAL_SECONDS, MAX_BIBLE_VISUAL_HOLD_SECONDS)
-        hold_end = min(duration, max(end, start + target_hold))
-        segments.append((path, 0.0, hold_end - start, is_video))
+            else:
+                midpoint = (start + end) / 2
+                nearest = min(planned, key=lambda item: abs((item[1] + item[2]) / 2 - midpoint))
+                path, _, _, is_video = nearest
+        segments.append((path, 0.0, end - start, is_video))
         used_paths.add(path)
-        cursor = hold_end
-        index += 1
-        while index < len(planned) and planned[index][2] <= cursor + 0.05:
-            index += 1
-    # The cue plan can end before the narration. Continue with unused uploads
-    # as fresh visual slots instead of extending the last image repeatedly.
-    unused_paths = [path for path in media_paths if path not in used_paths]
-    for path in unused_paths:
-        if cursor >= duration - 0.05:
-            break
-        target_hold = hold_rng.uniform(MIN_BIBLE_VISUAL_SECONDS, MAX_BIBLE_VISUAL_HOLD_SECONDS)
-        hold_end = min(duration, cursor + target_hold)
-        is_video = Path(path).suffix.lower() not in IMAGE_EXTS
-        segments.append((path, 0.0, hold_end - cursor, is_video))
-        used_paths.add(path)
-        cursor = hold_end
-    if segments and cursor < duration - 0.05:
-        # Repetition is now an explicit last resort only after all supplied
-        # visuals have been consumed.
-        path = segments[-1][0]
-        is_video = Path(path).suffix.lower() not in IMAGE_EXTS
-        segments.append((path, 0.0, duration - cursor, is_video))
     return segments
 
 
@@ -407,6 +396,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         segments: list[tuple[str, float, float, bool]] = []
         visual_plan_name = files.get("visual_plan")
         visual_cues_name = files.get("visual_cues")
+        generated_plan_on_trimmed_timeline = False
         if not visual_plan_name and visual_cues_name:
             cues_path = job_dir / visual_cues_name
             try:
@@ -434,28 +424,24 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                     cues,
                     duration_seconds=voiceover_duration,
                     seed=len(image_paths) * 7919 + round(voiceover_duration * 100),
+                    require_semantic_match=True,
                 )
                 generated_plan_path = job_dir / "generated_visual_plan.json"
                 generated_plan_path.write_text(json.dumps(generated_plan, ensure_ascii=False), encoding="utf-8")
                 visual_plan_name = generated_plan_path.name
+                generated_plan_on_trimmed_timeline = True
         if visual_plan_name:
-            # The plan was built on the raw narration timeline; move it onto
-            # the trimmed (first-audible) timeline the renderer now uses.
-            raw_segments = load_visual_plan(
-                job_dir, visual_plan_name, media_paths, raw_voiceover_duration
+            timeline_offset = 0.0 if generated_plan_on_trimmed_timeline else voiceover_start
+            segments = load_visual_plan(
+                job_dir, visual_plan_name, media_paths, voiceover_duration,
+                timeline_offset=timeline_offset,
             )
-            segments = []
-            for path, seg_start, seg_length, is_video in raw_segments:
-                shifted_start = seg_start - voiceover_start
-                if shifted_start + seg_length <= 0:
-                    continue
-                if shifted_start < 0:
-                    seg_length += shifted_start
-                    shifted_start = 0.0
-                if seg_length <= 0.05:
-                    continue
-                segments.append((path, shifted_start, seg_length, is_video))
         if not segments:
+            if any(Path(path).suffix.lower() in IMAGE_EXTS for path in media_paths):
+                raise RuntimeError(
+                    "Bible still images require narration cues and a verified visual match; "
+                    "the renderer will not substitute an unverified image sequence."
+                )
             remaining = voiceover_duration
             # Legacy fallback: process the ordered collection repeatedly when no
             # matching plan was supplied (for example, a video-only album).

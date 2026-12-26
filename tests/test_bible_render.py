@@ -2,7 +2,11 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
+
+import numpy as np
+from PIL import Image
 
 from photo_video import (
     BIBLE_XFADE_TRANSITIONS,
@@ -10,7 +14,12 @@ from photo_video import (
     build_bible_video_montage_ffmpeg_command,
 )
 from remote_worker import load_visual_plan, render_job
-from visual_matcher import build_visual_plan
+from visual_matcher import (
+    _slot_queries,
+    build_visual_plan,
+    choose_visual_slot_count,
+    visual_slot_timeline,
+)
 
 
 class BibleRenderCommandTests(unittest.TestCase):
@@ -26,7 +35,8 @@ class BibleRenderCommandTests(unittest.TestCase):
                 {"start": index * 5, "end": (index + 1) * 5, "text": f"scene {index}"}
                 for index in range(6)
             ]
-            plan = build_visual_plan(image_paths, cues, duration_seconds=30, seed=7)
+            with patch("visual_matcher._get_model", side_effect=RuntimeError("offline")):
+                plan = build_visual_plan(image_paths, cues, duration_seconds=30, seed=7)
             media = [entry["media"] for entry in plan]
             self.assertGreaterEqual(len(media), 3)
             self.assertEqual(len(set(media[:3])), 3)
@@ -52,7 +62,29 @@ class BibleRenderCommandTests(unittest.TestCase):
                 root, plan_path.name, [str(root / name) for name in ("one.jpg", "two.jpg", "three.jpg")], 12,
             )
             self.assertAlmostEqual(segments[0][2], 6.0)
-            self.assertAlmostEqual(sum(item[2] for item in segments), 12.0)
+            self.assertEqual(sum(item[2] for item in segments), 12.0)
+            self.assertTrue(all(6.0 <= item[2] <= 7.5 for item in segments))
+
+    def test_raw_plan_is_shifted_before_rebuilding_the_audible_timeline(self):
+        with tempfile.TemporaryDirectory(prefix="tagvideo-trimmed-plan-") as temp_dir:
+            root = Path(temp_dir)
+            names = ["before-audio.jpg", "scene-one.jpg", "scene-two.jpg"]
+            for name in names:
+                (root / name).touch()
+            plan_path = root / "plan.json"
+            plan_path.write_text(
+                '[{"media":"before-audio.jpg","start":0,"end":6},'
+                '{"media":"scene-one.jpg","start":6,"end":12},'
+                '{"media":"scene-two.jpg","start":12,"end":18}]',
+                encoding="utf-8",
+            )
+            segments = load_visual_plan(
+                root, plan_path.name, [str(root / name) for name in names], 12,
+                timeline_offset=6,
+            )
+            self.assertEqual([Path(segment[0]).name for segment in segments], names[1:])
+            self.assertTrue(all(6.0 <= segment[2] <= 7.5 for segment in segments))
+            self.assertEqual(sum(segment[2] for segment in segments), 12.0)
 
     def test_unused_uploads_fill_remaining_slots_before_repeats(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-unique-slots-") as temp_dir:
@@ -70,6 +102,93 @@ class BibleRenderCommandTests(unittest.TestCase):
             )
             selected = [Path(segment[0]).name for segment in segments]
             self.assertEqual(selected[:5], names)
+            self.assertTrue(all(6.0 <= segment[2] <= 7.5 for segment in segments))
+
+    def test_28_seconds_with_four_stills_is_four_contiguous_seven_second_holds(self):
+        slots = visual_slot_timeline(28, 4)
+        self.assertEqual(len(slots), 4)
+        self.assertTrue(all(abs((end - start) - 7.0) < 1e-9 for start, end in slots))
+        self.assertEqual(slots[0][0], 0.0)
+        self.assertAlmostEqual(slots[-1][1], 28.0)
+        for previous, current in zip(slots, slots[1:]):
+            self.assertAlmostEqual(previous[1], current[0])
+
+    def test_reference_80_scene_timeline_has_no_12_second_final_still(self):
+        self.assertEqual(choose_visual_slot_count(565, 80), 80)
+        slots = visual_slot_timeline(565, 80)
+        self.assertTrue(all(6.0 <= end - start <= 7.5 for start, end in slots))
+        self.assertAlmostEqual(slots[-1][1], 565.0)
+
+    def test_infeasible_narration_duration_is_rejected_instead_of_shortening_final_still(self):
+        with self.assertRaisesRegex(ValueError, "cannot be divided"):
+            choose_visual_slot_count(16, 3)
+        with self.assertRaisesRegex(ValueError, "6–7.5"):
+            visual_slot_timeline(16)
+
+    def test_scene_queries_use_only_overlapping_narration_cues(self):
+        cues = [
+            {"start": 0.0, "end": 7.0, "text": "Daniel speaks with his neighbors."},
+            {"start": 7.0, "end": 14.0, "text": "Proverbs 4:23; guard your heart."},
+        ]
+        first, second = _slot_queries(cues, 14, 2)
+        self.assertIn("Daniel speaks", first[2])
+        self.assertNotIn("Proverbs", first[2])
+        self.assertIn("Proverbs", second[2])
+        self.assertNotIn("Daniel speaks", second[2])
+
+        straddling = [{"start": 6.5, "end": 7.5, "text": "the bridge scene"}]
+        left, right = _slot_queries(straddling, 14, 2)
+        self.assertIn("bridge scene", left[2])
+        self.assertIn("bridge scene", right[2])
+
+    def test_global_semantic_matching_assigns_each_still_to_its_narration_scene(self):
+        class FakeClip:
+            def encode(self, items, **kwargs):
+                if isinstance(items[0], Image.Image):
+                    vectors = []
+                    for image in items:
+                        red, green, blue = image.convert("RGB").getpixel((0, 0))
+                        vectors.append([1.0, 0.0] if red > blue else [0.0, 1.0])
+                    return np.asarray(vectors)
+                return np.asarray([
+                    [1.0, 0.0] if "red scene" in text else [0.0, 1.0]
+                    for text in items
+                ])
+
+        with tempfile.TemporaryDirectory(prefix="tagvideo-semantic-match-") as temp_dir:
+            root = Path(temp_dir)
+            blue = root / "blue.jpg"
+            red = root / "red.jpg"
+            Image.new("RGB", (320, 320), (0, 0, 255)).save(blue)
+            Image.new("RGB", (320, 320), (255, 0, 0)).save(red)
+            cues = [
+                {"start": 0.0, "end": 6.0, "text": "red scene"},
+                {"start": 6.0, "end": 12.0, "text": "blue scene"},
+            ]
+            with patch("visual_matcher._get_model", return_value=FakeClip()):
+                plan = build_visual_plan(
+                    [str(blue), str(red)], cues, duration_seconds=12,
+                    require_semantic_match=True,
+                )
+                ordered_plan = build_visual_plan(
+                    [str(red), str(blue)], cues, duration_seconds=12,
+                    require_semantic_match=True,
+                )
+            self.assertEqual([entry["media"] for entry in plan], ["red.jpg", "blue.jpg"])
+            self.assertEqual([entry["media"] for entry in ordered_plan], ["red.jpg", "blue.jpg"])
+            self.assertTrue(all(entry["matched"] for entry in plan))
+            self.assertTrue(all(6.0 <= entry["end"] - entry["start"] <= 7.5 for entry in plan))
+
+    def test_bible_strict_mode_does_not_fall_back_when_matcher_is_unavailable(self):
+        with tempfile.TemporaryDirectory(prefix="tagvideo-strict-match-") as temp_dir:
+            image = Path(temp_dir) / "one.jpg"
+            Image.new("RGB", (320, 320), "red").save(image)
+            with patch("visual_matcher._get_model", side_effect=RuntimeError("model offline")):
+                with self.assertRaisesRegex(RuntimeError, "stopped rather than using unverified visuals"):
+                    build_visual_plan(
+                        [str(image)], [{"start": 0, "end": 12, "text": "Daniel walks"}],
+                        duration_seconds=12, require_semantic_match=True,
+                    )
 
     def test_command_has_slow_motion_calm_transitions_and_ducked_mix(self):
         command = build_bible_photo_video_ffmpeg_command(
@@ -169,7 +288,7 @@ class BibleRenderFFmpegTests(unittest.TestCase):
 
             voice_path = root / "voice.wav"
             music_path = root / "music.wav"
-            for path, frequency, duration in ((voice_path, 440, 3), (music_path, 180, 1)):
+            for path, frequency, duration in ((voice_path, 440, 12), (music_path, 180, 1)):
                 result = subprocess.run(
                     ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
                      f"sine=frequency={frequency}:sample_rate=48000:duration={duration}", str(path)],
@@ -183,7 +302,7 @@ class BibleRenderFFmpegTests(unittest.TestCase):
                 "[V4+ Styles]\nFormat: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding\n"
                 "Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n"
                 "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
-                "Dialogue: 0,0:00:00.20,0:00:02.50,Default,,0,0,0,,The Lord is my shepherd.\n",
+                "Dialogue: 0,0:00:00.20,0:00:11.50,Default,,0,0,0,,The Lord is my shepherd.\n",
                 encoding="utf-8",
             )
             output = root / "bible.mp4"
@@ -194,6 +313,12 @@ class BibleRenderFFmpegTests(unittest.TestCase):
             shutil.copy(voice_path, job_dir / voice_path.name)
             shutil.copy(music_path, job_dir / music_path.name)
             shutil.copy(subtitle_path, job_dir / subtitle_path.name)
+            plan_path = job_dir / "visual_plan.json"
+            plan_path.write_text(
+                '[{"media":"image1.jpg","start":0,"end":6},'
+                '{"media":"image2.jpg","start":6,"end":12}]',
+                encoding="utf-8",
+            )
             result = render_job(
                 job_dir,
                 {
@@ -201,6 +326,7 @@ class BibleRenderFFmpegTests(unittest.TestCase):
                     "voiceover": voice_path.name,
                     "background_music": music_path.name,
                     "subtitles": subtitle_path.name,
+                    "visual_plan": plan_path.name,
                 },
                 {
                     "media": [path.name for path in image_paths],
@@ -219,7 +345,7 @@ class BibleRenderFFmpegTests(unittest.TestCase):
                 ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(result)],
                 capture_output=True, text=True, timeout=20, check=True,
             )
-            self.assertAlmostEqual(float(probe.stdout.strip()), 6.0, delta=0.35)
+            self.assertAlmostEqual(float(probe.stdout.strip()), 15.0, delta=0.35)
             streams = subprocess.run(
                 ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(result)],
                 capture_output=True, text=True, timeout=20, check=True,

@@ -1,11 +1,10 @@
-"""Build a smart, diverse visual plan for narrated study videos."""
+"""Build a semantic, narration-aligned visual plan for Bible study videos."""
 
 from __future__ import annotations
 
 import logging
 import math
 import os
-import random
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -16,7 +15,9 @@ logger = logging.getLogger(__name__)
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 DEFAULT_MODEL_NAME = "clip-ViT-B-32"
 DEFAULT_MIN_SCORE = 0.18
-VISUAL_SLOT_SECONDS = 7.5
+MIN_VISUAL_SLOT_SECONDS = 6.0
+MAX_VISUAL_SLOT_SECONDS = 7.5
+TARGET_VISUAL_SLOT_SECONDS = 7.0
 _MODEL = None
 
 
@@ -37,6 +38,37 @@ def _minimum_score() -> float:
         return max(-1.0, min(1.0, float(os.environ.get("VISUAL_MATCH_MIN_SCORE", DEFAULT_MIN_SCORE))))
     except (TypeError, ValueError):
         return DEFAULT_MIN_SCORE
+
+
+def choose_visual_slot_count(duration_seconds: float, preferred_count: int = 0) -> int:
+    """Choose a count whose evenly distributed holds are all 6–7.5 seconds."""
+    duration = _safe_float(duration_seconds, 0.0)
+    if duration <= 0:
+        raise ValueError("Narration duration must be positive for Bible visual matching.")
+    minimum_count = math.ceil((duration - 1e-9) / MAX_VISUAL_SLOT_SECONDS)
+    maximum_count = math.floor((duration + 1e-9) / MIN_VISUAL_SLOT_SECONDS)
+    if minimum_count > maximum_count:
+        raise ValueError(
+            f"A {duration:.2f}-second narration cannot be divided into visual holds of 6–7.5 seconds. "
+            "Adjust the narration length before rendering."
+        )
+    target_count = max(
+        minimum_count,
+        min(maximum_count, int(round(duration / TARGET_VISUAL_SLOT_SECONDS))),
+    )
+    preferred = int(preferred_count or 0)
+    if minimum_count <= preferred <= maximum_count:
+        return preferred
+    return target_count
+
+
+def visual_slot_timeline(duration_seconds: float, slot_count: int | None = None) -> list[tuple[float, float]]:
+    """Return contiguous slot boundaries whose lengths sum exactly to narration duration."""
+    duration = _safe_float(duration_seconds, 0.0)
+    count = int(slot_count or choose_visual_slot_count(duration))
+    if count < 1 or count * MIN_VISUAL_SLOT_SECONDS > duration + 1e-7 or count * MAX_VISUAL_SLOT_SECONDS < duration - 1e-7:
+        raise ValueError("The requested Bible visual-slot count cannot satisfy the 6–7.5 second hold range.")
+    return [(duration * index / count, duration * (index + 1) / count) for index in range(count)]
 
 
 def _get_model():
@@ -77,22 +109,100 @@ def _image_quality(path: str) -> float:
         return 0.5
 
 
-def _slot_queries(cues: list[dict[str, Any]], duration: float) -> list[tuple[float, float, str]]:
-    """Create contextual narration queries on a stable 7.5-second visual grid."""
-    count = max(1, math.ceil(duration / VISUAL_SLOT_SECONDS))
-    slots = []
-    for index in range(count):
-        start = index * VISUAL_SLOT_SECONDS
-        end = min(duration, (index + 1) * VISUAL_SLOT_SECONDS)
-        nearby = [
-            cue["text"] for cue in cues
-            if cue["end"] > start - 4.0 and cue["start"] < end + 4.0
-        ]
-        query = "Narrated visual study scene: " + " ".join(dict.fromkeys(nearby))
-        if query.endswith(": "):
-            query += " relevant subject, setting, and action"
-        slots.append((start, end, query[:1800]))
-    return slots
+def _slot_queries(
+    cues: list[dict[str, Any]],
+    duration: float,
+    slot_count: int | None = None,
+) -> list[tuple[float, float, str]]:
+    """Build scene queries only from transcript cues overlapping each visual slot."""
+    slots = visual_slot_timeline(duration, slot_count)
+    result = []
+    for start, end in slots:
+        overlapping = [cue for cue in cues if cue["end"] > start and cue["start"] < end]
+        if not overlapping and cues:
+            # For a brief pause, use the nearest spoken cue rather than a broad
+            # window that blends content from the prior and following scenes.
+            midpoint = (start + end) / 2
+            overlapping = [min(cues, key=lambda cue: min(abs(midpoint - cue["start"]), abs(midpoint - cue["end"]))) ]
+        narration = " ".join(dict.fromkeys(cue["text"] for cue in overlapping)).strip()
+        query = (
+            "Photorealistic visual of the specific people, objects, setting, and action described by this narration: "
+            + (narration or "continue the immediately surrounding narrated scene")
+        )
+        result.append((start, end, query[:1000]))
+    return result
+
+
+def _minimum_cost_assignment(cost: np.ndarray) -> list[int]:
+    """Return one unique column per row for a rectangular matrix with rows <= columns."""
+    row_count, column_count = cost.shape
+    if row_count > column_count:
+        raise ValueError("Image-assignment matrix must have at least as many candidates as slots.")
+    u = np.zeros(row_count + 1, dtype=float)
+    v = np.zeros(column_count + 1, dtype=float)
+    matched_row = np.zeros(column_count + 1, dtype=int)
+    predecessor = np.zeros(column_count + 1, dtype=int)
+    for row in range(1, row_count + 1):
+        matched_row[0] = row
+        column = 0
+        minimum = np.full(column_count + 1, np.inf, dtype=float)
+        used = np.zeros(column_count + 1, dtype=bool)
+        while True:
+            used[column] = True
+            active_row = matched_row[column]
+            delta = np.inf
+            next_column = 0
+            for candidate in range(1, column_count + 1):
+                if used[candidate]:
+                    continue
+                reduced = cost[active_row - 1, candidate - 1] - u[active_row] - v[candidate]
+                if reduced < minimum[candidate]:
+                    minimum[candidate] = reduced
+                    predecessor[candidate] = column
+                if minimum[candidate] < delta:
+                    delta = minimum[candidate]
+                    next_column = candidate
+            for candidate in range(column_count + 1):
+                if used[candidate]:
+                    u[matched_row[candidate]] += delta
+                    v[candidate] -= delta
+                else:
+                    minimum[candidate] -= delta
+            column = next_column
+            if matched_row[column] == 0:
+                break
+        while True:
+            previous = predecessor[column]
+            matched_row[column] = matched_row[previous]
+            column = previous
+            if column == 0:
+                break
+    assignment = [-1] * row_count
+    for column in range(1, column_count + 1):
+        if matched_row[column]:
+            assignment[matched_row[column] - 1] = column - 1
+    return assignment
+
+
+def _global_assignment(
+    paths: list[str],
+    semantic: list[dict[str, float]],
+    quality: dict[str, float],
+) -> list[str]:
+    """Maximize total semantic match across all slots instead of greedy reassignment."""
+    slot_count = len(semantic)
+    repeated_paths = paths * max(1, math.ceil(slot_count / max(1, len(paths))))
+    if len(repeated_paths) < slot_count:
+        repeated_paths *= math.ceil(slot_count / max(1, len(repeated_paths)))
+    scores = np.asarray(
+        [
+            [semantic[slot].get(path, -1.0) + 0.01 * quality.get(path, 0.5) for path in repeated_paths]
+            for slot in range(slot_count)
+        ],
+        dtype=float,
+    )
+    columns = _minimum_cost_assignment(-scores)
+    return [repeated_paths[column] for column in columns]
 
 
 def build_visual_plan(
@@ -101,8 +211,14 @@ def build_visual_plan(
     *,
     duration_seconds: float,
     seed: int | None = None,
+    require_semantic_match: bool = False,
 ) -> list[dict[str, Any]]:
-    """Select one diverse, quality-checked visual for every timeline slot."""
+    """Select narration-matched visuals on contiguous 6–7.5-second slots.
+
+    Strict Bible renders set ``require_semantic_match=True`` so missing model
+    inference or a weak image/text match raises an error instead of silently
+    substituting a merely high-quality but unrelated upload.
+    """
     duration = max(0.1, _safe_float(duration_seconds, 0.1))
     paths = [
         str(path) for path in image_paths
@@ -111,17 +227,20 @@ def build_visual_plan(
     if not paths:
         raise ValueError("Visual matching requires at least one readable image.")
 
-    rng = random.Random(seed if seed is not None else len(paths) * 7919 + round(duration * 100))
+    rng_seed = seed if seed is not None else len(paths) * 7919 + round(duration * 100)
     cue_list = _normalise_cues(cues, duration)
-    slots = _slot_queries(cue_list, duration)
+    if require_semantic_match and not cue_list:
+        raise RuntimeError("Bible image study cannot verify scene alignment because narration cues are empty.")
+    slot_count = choose_visual_slot_count(duration, len(paths))
+    slots = _slot_queries(cue_list, duration, slot_count)
     quality = {path: _image_quality(path) for path in paths}
-    embeddings: dict[str, np.ndarray] = {}
     semantic: list[dict[str, float]] = []
     model_error = None
+    images: list[Image.Image] = []
 
     try:
         model = _get_model()
-        usable_paths, images = [], []
+        usable_paths = []
         for path in paths:
             try:
                 with Image.open(path) as source:
@@ -129,13 +248,14 @@ def build_visual_plan(
                 usable_paths.append(path)
             except Exception as exc:
                 logger.warning("Skipping unreadable visual %s: %s", path, exc)
+        if require_semantic_match and len(usable_paths) != len(paths):
+            raise RuntimeError("One or more uploaded Bible images could not be decoded for scene verification.")
         if not images:
             raise RuntimeError("No readable visuals were available for semantic matching.")
         image_vectors = np.asarray(
             model.encode(images, convert_to_numpy=True, normalize_embeddings=True, show_progress_bar=False),
             dtype=float,
         )
-        embeddings = {path: image_vectors[index] for index, path in enumerate(usable_paths)}
         text_vectors = np.asarray(
             model.encode(
                 [query for _, _, query in slots],
@@ -149,50 +269,73 @@ def build_visual_plan(
             dict(zip(usable_paths, (image_vectors @ text_vector).reshape(-1).tolist()))
             for text_vector in text_vectors
         ]
-        for image in images:
-            image.close()
     except Exception as exc:
         model_error = str(exc)
-        logger.warning("Semantic visual matching unavailable; using quality fallback: %s", exc)
+        logger.warning("Semantic visual matching unavailable: %s", exc)
+        if require_semantic_match:
+            raise RuntimeError(
+                "Bible image study could not verify narration-to-image matches; "
+                f"render stopped rather than using unverified visuals. Matcher error: {model_error[:300]}"
+            ) from exc
         semantic = [{} for _ in slots]
+    finally:
+        for image in images:
+            image.close()
 
-    selected_paths: list[str] = []
-    plan: list[dict[str, Any]] = []
     threshold = _minimum_score()
-    for slot_index, (start, end, query) in enumerate(slots):
-        unused = [path for path in paths if path not in selected_paths]
-        candidates = unused or paths
-        slot_scores = semantic[slot_index] if slot_index < len(semantic) else {}
-
-        def score(path: str) -> float:
-            semantic_score = slot_scores.get(path, 0.0)
-            diversity_penalty = 0.0
-            if path in embeddings and selected_paths:
-                similarities = [float(embeddings[path] @ embeddings[used]) for used in selected_paths if used in embeddings]
-                diversity_penalty = 0.25 * max(similarities, default=0.0)
-            return semantic_score + 0.08 * quality.get(path, 0.5) - diversity_penalty
-
-        ranked = sorted(candidates, key=score, reverse=True)
-        if not ranked:
-            selected = rng.choice(paths)
-        elif slot_scores and score(ranked[0]) < threshold and len(ranked) > 1:
-            selected = ranked[1]
+    selected_paths: list[str]
+    if semantic and semantic[0]:
+        matching_paths = list(semantic[0])
+        sequential_scores = [
+            semantic[index].get(path, -1.0)
+            for index, path in enumerate(matching_paths)
+        ] if len(matching_paths) == len(slots) else []
+        # The supplied reference maps images sequentially to narration. Keep
+        # that chronology when each same-position image passes the confidence
+        # threshold; only reorder when semantic evidence shows it is needed.
+        if sequential_scores and all(score >= threshold for score in sequential_scores):
+            selected_paths = matching_paths
         else:
-            selected = ranked[0]
-        selected_paths.append(selected)
-        semantic_score = slot_scores.get(selected)
+            selected_paths = _global_assignment(matching_paths, semantic, quality)
+        for slot_index, selected in enumerate(selected_paths):
+            match_score = semantic[slot_index].get(selected, -1.0)
+            if require_semantic_match and match_score < threshold:
+                start, end, _ = slots[slot_index]
+                raise RuntimeError(
+                    f"Bible image study found no confident visual match for narration at "
+                    f"{start:.1f}–{end:.1f}s (best assigned similarity {match_score:.3f}, "
+                    f"required {threshold:.3f}). Upload an image that depicts that narrated scene."
+                )
+    else:
+        if require_semantic_match:
+            raise RuntimeError("Bible image study has no semantic image/text scores to verify.")
+        # Compatibility mode is only for non-Bible callers/tests. It is not
+        # used by production Bible jobs, which require semantic verification.
+        selected_paths = []
+        for slot_index in range(len(slots)):
+            unused = [path for path in paths if path not in selected_paths]
+            candidates = unused or paths
+            selected_paths.append(rng_choice(candidates, rng_seed, slot_index))
+
+    plan = []
+    for slot_index, ((start, end, query), selected) in enumerate(zip(slots, selected_paths)):
+        semantic_score = semantic[slot_index].get(selected) if semantic and semantic[slot_index] else None
         plan.append({
             "start": round(start, 4),
             "end": round(end, 4),
             "media": Path(selected).name,
             "score": round(float(semantic_score), 4) if semantic_score is not None else None,
             "quality": quality.get(selected, 0.5),
-            "matched": bool(slot_scores),
+            "matched": bool(semantic_score is not None and semantic_score >= threshold),
             "slot": slot_index,
             "query": query,
         })
-
     if model_error:
         for entry in plan:
             entry["matcher_error"] = model_error[:240]
     return plan
+
+
+def rng_choice(paths: list[str], seed: int, slot_index: int) -> str:
+    """Deterministic compatibility fallback used only outside strict Bible rendering."""
+    return paths[(seed + slot_index) % len(paths)]
