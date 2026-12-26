@@ -220,10 +220,8 @@ def build_photo_video_ffmpeg_command(
     return command
 
 
-# Bible output is a watch/streaming copy, not a 4K master: 720p with a hard
-# bitrate cap so the Watch link starts instantly, uses little data, and never
-# stalls mid-playback. CRF alone lets busy scenes spike far above what a
-# phone connection can sustain, hence maxrate + a small VBV buffer.
+# Default Bible output remains a compact streaming copy; Telegram can request
+# the 4K profile for the downloadable Bible result.
 BIBLE_STREAM_WIDTH = 1280
 BIBLE_STREAM_HEIGHT = 720
 BIBLE_VIDEO_BITRATE = "1500k"
@@ -233,10 +231,7 @@ BIBLE_AUDIO_BITRATE = "128k"
 
 
 BIBLE_XFADE_TRANSITIONS = (
-    "fade", "dissolve", "wipeleft", "wiperight", "slideleft", "slideright",
-    "circleopen", "circleclose", "circlecrop", "rectcrop", "radial",
-    "smoothleft", "smoothright", "smoothup", "smoothdown",
-    "vertopen", "vertclose", "horzopen", "horzclose",
+    "fade",
 )
 BIBLE_TRANSITION_SECONDS = 6.0
 BIBLE_EFFECT_FILTERS = (
@@ -314,18 +309,21 @@ def render_bible_video_chunked(
             motion = index % 8
             render_frames = max(1, round(render_length * fps))
             progress = f"min(on/{max(1, render_frames - 1)},1)"
+            # Smoothstep easing removes the linear-motion jerk at the start
+            # and end of each Ken Burns move.
+            eased_progress = f"(({progress})*({progress})*(3-2*({progress})))"
             # Every still gets a continuous pan as well as the 100%->120%
             # zoom. There are no centered/static cases: cycle through
             # diagonals, horizontal pans, and vertical pans for variety.
             pan_expressions = (
-                (f"(iw-iw/zoom)*{progress}", f"(ih-ih/zoom)*{progress}"),
-                (f"(iw-iw/zoom)*(1-{progress})", f"(ih-ih/zoom)*{progress}"),
-                (f"(iw-iw/zoom)*{progress}", f"(ih-ih/zoom)*(1-{progress})"),
-                (f"(iw-iw/zoom)*(1-{progress})", f"(ih-ih/zoom)*(1-{progress})"),
-                (f"(iw-iw/zoom)*{progress}", "ih/2-(ih/zoom/2)"),
-                (f"(iw-iw/zoom)*(1-{progress})", "ih/2-(ih/zoom/2)"),
-                ("iw/2-(iw/zoom/2)", f"(ih-ih/zoom)*{progress}"),
-                ("iw/2-(iw/zoom/2)", f"(ih-ih/zoom)*(1-{progress})"),
+                (f"(iw-iw/zoom)*{eased_progress}", f"(ih-ih/zoom)*{eased_progress}"),
+                (f"(iw-iw/zoom)*(1-{eased_progress})", f"(ih-ih/zoom)*{eased_progress}"),
+                (f"(iw-iw/zoom)*{eased_progress}", f"(ih-ih/zoom)*(1-{eased_progress})"),
+                (f"(iw-iw/zoom)*(1-{eased_progress})", f"(ih-ih/zoom)*(1-{eased_progress})"),
+                (f"(iw-iw/zoom)*{eased_progress}", "ih/2-(ih/zoom/2)"),
+                (f"(iw-iw/zoom)*(1-{eased_progress})", "ih/2-(ih/zoom/2)"),
+                ("iw/2-(iw/zoom/2)", f"(ih-ih/zoom)*{eased_progress}"),
+                ("iw/2-(iw/zoom/2)", f"(ih-ih/zoom)*(1-{eased_progress})"),
             )
             x_expression, y_expression = pan_expressions[motion]
             command = [
@@ -404,6 +402,9 @@ def render_bible_video_chunked(
         round_index += 1
 
     silent, _ = current[0]
+    video_bitrate = "20M" if width >= 3840 or height >= 2160 else BIBLE_VIDEO_BITRATE
+    video_maxrate = "24M" if width >= 3840 or height >= 2160 else BIBLE_VIDEO_MAXRATE
+    video_bufsize = "48M" if width >= 3840 or height >= 2160 else BIBLE_VIDEO_BUFSIZE
 
     escaped_subtitle = _escape_filter_path(subtitle_path)
     total = duration_seconds + music_tail_seconds
@@ -434,7 +435,7 @@ def render_bible_video_chunked(
         "-filter_complex", f"[0:v]tpad=stop_mode=clone:stop_duration={music_tail_seconds:.6f},ass=filename='{escaped_subtitle}'[vout];{audio_graph}",
         "-map", "[vout]", "-map", "[aout]", "-t", f"{total:.6f}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "0", "-pix_fmt", "yuv420p",
-        "-b:v", BIBLE_VIDEO_BITRATE, "-maxrate", BIBLE_VIDEO_MAXRATE, "-bufsize", BIBLE_VIDEO_BUFSIZE,
+        "-b:v", video_bitrate, "-maxrate", video_maxrate, "-bufsize", video_bufsize,
         "-r", str(fps), "-c:a", "aac", "-b:a", BIBLE_AUDIO_BITRATE, "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", output_path,
     ])
