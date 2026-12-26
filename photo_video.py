@@ -238,7 +238,7 @@ BIBLE_XFADE_TRANSITIONS = (
     "smoothleft", "smoothright", "smoothup", "smoothdown",
     "vertopen", "vertclose", "horzopen", "horzclose",
 )
-BIBLE_TRANSITION_SECONDS = 3.0
+BIBLE_TRANSITION_SECONDS = 6.0
 BIBLE_EFFECT_FILTERS = (
     "eq=saturation=1.03:contrast=1.02",
     "eq=saturation=0.96:contrast=1.03",
@@ -448,7 +448,7 @@ def build_bible_photo_video_ffmpeg_command(
     duration_seconds: float,
     subtitle_path: str | os.PathLike[str],
     transition_picker: Callable[[Sequence[str]], str] | None = None,
-    transition_seconds: float = 5.0,
+    transition_seconds: float = 10.0,
     music_volume: float = 1.08,
     voice_volume: float = 1.0,
     music_tail_seconds: float = 3.0,
@@ -605,7 +605,7 @@ def build_bible_video_montage_ffmpeg_command(
     *,
     duration_seconds: float,
     subtitle_path: str | os.PathLike[str],
-    transition_seconds: float = 10.0,
+    transition_seconds: float = 20.0,
     music_volume: float = 1.08,
     voice_volume: float = 1.0,
     music_tail_seconds: float = 3.0,
