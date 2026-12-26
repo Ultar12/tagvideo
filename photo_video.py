@@ -311,19 +311,23 @@ def render_bible_video_chunked(
             # during the crossfade so the zoom continues while the next image
             # enters instead of freezing on the last frame.
             render_length = length + BIBLE_TRANSITION_SECONDS
-            motion = index % 4
+            motion = index % 8
             render_frames = max(1, round(render_length * fps))
             progress = f"min(on/{max(1, render_frames - 1)},1)"
-            x_expression = (
-                f"(iw-iw/zoom)*{progress}" if motion == 0 else
-                f"(iw-iw/zoom)*(1-{progress})" if motion == 1 else
-                "iw/2-(iw/zoom/2)"
+            # Every still gets a continuous pan as well as the 100%->120%
+            # zoom. There are no centered/static cases: cycle through
+            # diagonals, horizontal pans, and vertical pans for variety.
+            pan_expressions = (
+                (f"(iw-iw/zoom)*{progress}", f"(ih-ih/zoom)*{progress}"),
+                (f"(iw-iw/zoom)*(1-{progress})", f"(ih-ih/zoom)*{progress}"),
+                (f"(iw-iw/zoom)*{progress}", f"(ih-ih/zoom)*(1-{progress})"),
+                (f"(iw-iw/zoom)*(1-{progress})", f"(ih-ih/zoom)*(1-{progress})"),
+                (f"(iw-iw/zoom)*{progress}", "ih/2-(ih/zoom/2)"),
+                (f"(iw-iw/zoom)*(1-{progress})", "ih/2-(ih/zoom/2)"),
+                ("iw/2-(iw/zoom/2)", f"(ih-ih/zoom)*{progress}"),
+                ("iw/2-(iw/zoom/2)", f"(ih-ih/zoom)*(1-{progress})"),
             )
-            y_expression = (
-                f"(ih-ih/zoom)*{progress}" if motion == 2 else
-                f"(ih-ih/zoom)*(1-{progress})" if motion == 3 else
-                "ih/2-(ih/zoom/2)"
-            )
+            x_expression, y_expression = pan_expressions[motion]
             command = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                 "-i", source,
