@@ -357,11 +357,6 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         # trim leading silence: it can contain the opening breath, first word,
         # or intentional timing that must remain aligned with the visuals.
         voiceover_start = 0.0
-        music_start = detect_first_audible_start(
-            str(voiceover_path), total_duration=raw_voiceover_duration
-        )
-        if raw_voiceover_duration - music_start <= 0.5:
-            music_start = 0.0
         voiceover_duration = max(0.1, raw_voiceover_duration)
         maximum_duration = max(1.0, float(options.get("max_output_seconds", 1800.0)))
         if voiceover_duration > maximum_duration:
@@ -454,7 +449,6 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             fps=int(options.get("fps", 24)),
             progress_callback=report_progress,
             voiceover_start_seconds=voiceover_start,
-            music_start_seconds=music_start,
         )
         return output
 
