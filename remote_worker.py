@@ -40,6 +40,11 @@ from video_dimensions import get_dimensions_for_aspect, probe_media_dimensions
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 MIN_BIBLE_VISUAL_SECONDS = 6.0
 MAX_BIBLE_VISUAL_HOLD_SECONDS = 6.0
+HVID_AUDIO_FILTER = (
+    "equalizer=f=100:t=q:w=1:g=1.5,equalizer=f=3500:t=q:w=1:g=1.2,"
+    "acompressor=threshold=-20dB:ratio=2:attack=20:release=250:makeup=1dB,"
+    "loudnorm=I=-16:TP=-1.5:LRA=11"
+)
 
 
 def report_progress(percent: int, message: str) -> None:
@@ -98,8 +103,11 @@ def build_continuous_video_command(
     if audio_path:
         command.extend(["-stream_loop", "-1", "-i", audio_path])
     video_filter = (
+        "crop=trunc(iw*0.94/2)*2:trunc(ih*0.94/2)*2:(iw-ow)/2:(ih-oh)/2,"
         f"scale={int(width)}:{int(height)}:force_original_aspect_ratio=decrease:flags=lanczos,"
-        f"pad={int(width)}:{int(height)}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p"
+        f"pad={int(width)}:{int(height)}:(ow-iw)/2:(oh-ih)/2:color=black,"
+        "eq=brightness=0.035:contrast=1.10:saturation=1.12,"
+        "unsharp=5:5:0.45:5:5:0.0,setsar=1,format=yuv420p"
     )
     if subtitle_path:
         escaped = str(subtitle_path).replace("\\", "\\\\")
@@ -110,11 +118,17 @@ def build_continuous_video_command(
         video_filter += f",setpts=PTS*{float(video_tempo_factor):.9f}"
     command.extend(["-vf", video_filter, "-map", "0:v:0"])
     if audio_path:
-        command.extend(["-map", "1:a:0", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2"])
+        command.extend([
+            "-map", "1:a:0", "-af", HVID_AUDIO_FILTER,
+            "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
+        ])
     elif keep_source_audio:
         # A source audio stream can be shorter than its video stream; pad it so
         # -shortest does not cut the continuous picture off at the audio end.
-        command.extend(["-map", "0:a:0?", "-af", "apad", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2"])
+        command.extend([
+            "-map", "0:a:0?", "-af", f"apad,{HVID_AUDIO_FILTER}",
+            "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
+        ])
     else:
         command.append("-an")
     command.extend([

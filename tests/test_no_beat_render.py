@@ -22,9 +22,14 @@ class NoBeatRenderTests(unittest.TestCase):
         self.assertIn("1440:2560", joined)
         self.assertIn("force_original_aspect_ratio=decrease", joined)
         self.assertIn("pad=1440:2560", joined)
-        self.assertNotIn("crop=", joined)
+        self.assertIn("crop=trunc(iw*0.94/2)*2:trunc(ih*0.94/2)*2", joined)
+        self.assertIn("brightness=0.035:contrast=1.10:saturation=1.12", joined)
+        self.assertIn("unsharp=5:5:0.45", joined)
         self.assertIn("-profile:v main", joined)
         self.assertIn("-ac 2", joined)
+        self.assertIn("-af", command)
+        self.assertIn("loudnorm=I=-16:TP=-1.5:LRA=11", joined)
+        self.assertIn("acompressor=threshold=-20dB:ratio=2", joined)
         self.assertNotIn("atrim", joined)
         self.assertNotIn("-ss", command)
 
@@ -122,7 +127,8 @@ class NoBeatRenderTests(unittest.TestCase):
         )
         self.assertIn("0:a:0?", command)
         self.assertIn("-af", command)
-        self.assertIn("apad", command)
+        self.assertIn("apad,equalizer=f=100", " ".join(command))
+        self.assertIn("loudnorm=I=-16:TP=-1.5:LRA=11", " ".join(command))
         self.assertNotIn("-an", command)
 
 
