@@ -35,17 +35,11 @@ from photo_video import (
 )
 from video_enhancer import build_enhance_filter, strip_metadata_flags
 from visual_matcher import (
-    MAX_VISUAL_SLOT_SECONDS,
-    MIN_VISUAL_SLOT_SECONDS,
     build_visual_plan,
-    choose_visual_slot_count,
-    visual_slot_timeline,
 )
 from video_dimensions import get_dimensions_for_aspect, probe_media_dimensions
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-MIN_BIBLE_VISUAL_SECONDS = MIN_VISUAL_SLOT_SECONDS
-MAX_BIBLE_VISUAL_HOLD_SECONDS = MAX_VISUAL_SLOT_SECONDS
 HVID_AUDIO_FILTER = (
     "equalizer=f=100:t=q:w=1:g=1.5,equalizer=f=3500:t=q:w=1:g=1.2,"
     "acompressor=threshold=-20dB:ratio=2:attack=20:release=250:makeup=1dB,"
@@ -180,7 +174,7 @@ def load_visual_plan(
     *,
     timeline_offset: float = 0.0,
 ) -> list[tuple[str, float, float, bool]]:
-    """Fit matched scene assignments to a complete, 6–7.5-second timeline."""
+    """Preserve matched scene assignments on the exact voiceover timeline."""
     plan_path = job_dir / plan_name
     if not plan_path.is_file():
         return []
@@ -213,25 +207,22 @@ def load_visual_plan(
     if not planned:
         raise RuntimeError("The visual matching plan did not contain usable visuals.")
 
-    slot_count = choose_visual_slot_count(duration)
-    timeline = visual_slot_timeline(duration, slot_count)
     segments: list[tuple[str, float, float, bool]] = []
-    for start, end in timeline:
-        # Pick the plan entry that best covers the slot midpoint/interval. Do
-        # not replace a semantic match with an arbitrary unused upload.
-        overlaps = []
-        for index, item in enumerate(planned):
-            _, item_start, item_end, _ = item
-            overlap = max(0.0, min(end, item_end) - max(start, item_start))
-            if overlap > 0:
-                overlaps.append((overlap, index, item))
-        if overlaps:
-            _, _, (path, _, _, is_video) = max(overlaps, key=lambda candidate: (candidate[0], -candidate[1]))
-        else:
-            midpoint = (start + end) / 2
-            nearest = min(planned, key=lambda item: abs((item[1] + item[2]) / 2 - midpoint))
-            path, _, _, is_video = nearest
-        segments.append((path, 0.0, end - start, is_video))
+    cursor = 0.0
+    for path, start, end, is_video in sorted(planned, key=lambda item: (item[1], item[2])):
+        if start > cursor + 1e-6:
+            nearest = min(planned, key=lambda item: abs((item[1] + item[2]) / 2 - (cursor + start) / 2))
+            segments.append((nearest[0], 0.0, start - cursor, nearest[3]))
+        actual_start = max(cursor, start)
+        actual_end = min(float(duration), end)
+        if actual_end > actual_start + 0.05:
+            segments.append((path, 0.0, actual_end - actual_start, is_video))
+            cursor = actual_end
+        if cursor >= duration - 1e-6:
+            break
+    if cursor < duration - 1e-6:
+        nearest = min(planned, key=lambda item: abs((item[1] + item[2]) / 2 - cursor))
+        segments.append((nearest[0], 0.0, duration - cursor, nearest[3]))
     return segments
 
 
@@ -414,6 +405,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                     duration_seconds=voiceover_duration,
                     seed=len(image_paths) * 7919 + round(voiceover_duration * 100),
                     require_semantic_match=True,
+                    gemma_cache_path=job_dir / "image_captions.json",
                 )
                 generated_plan_path = job_dir / "generated_visual_plan.json"
                 generated_plan_path.write_text(json.dumps(generated_plan, ensure_ascii=False), encoding="utf-8")

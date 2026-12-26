@@ -46,7 +46,7 @@ class BibleRenderCommandTests(unittest.TestCase):
                     self.assertEqual(set(media[:index]), {Path(path).name for path in image_paths})
                     break
 
-    def test_visual_plan_holds_short_visuals_for_six_seconds(self):
+    def test_visual_plan_preserves_uploaded_narration_boundaries(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-visual-plan-") as temp_dir:
             root = Path(temp_dir)
             for name in ("one.jpg", "two.jpg", "three.jpg"):
@@ -61,9 +61,9 @@ class BibleRenderCommandTests(unittest.TestCase):
             segments = load_visual_plan(
                 root, plan_path.name, [str(root / name) for name in ("one.jpg", "two.jpg", "three.jpg")], 12,
             )
-            self.assertAlmostEqual(segments[0][2], 6.0)
+            self.assertAlmostEqual(segments[0][2], 2.0)
             self.assertEqual(sum(item[2] for item in segments), 12.0)
-            self.assertTrue(all(6.0 <= item[2] <= 7.5 for item in segments))
+            self.assertEqual([item[2] for item in segments], [2.0, 2.0, 8.0])
 
     def test_raw_plan_is_shifted_before_rebuilding_the_audible_timeline(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-trimmed-plan-") as temp_dir:
@@ -83,7 +83,7 @@ class BibleRenderCommandTests(unittest.TestCase):
                 timeline_offset=6,
             )
             self.assertEqual([Path(segment[0]).name for segment in segments], names[1:])
-            self.assertTrue(all(6.0 <= segment[2] <= 7.5 for segment in segments))
+            self.assertEqual([segment[2] for segment in segments], [6.0, 6.0])
             self.assertEqual(sum(segment[2] for segment in segments), 12.0)
 
     def test_unmatched_uploads_do_not_fill_visual_plan_gaps(self):
@@ -101,10 +101,10 @@ class BibleRenderCommandTests(unittest.TestCase):
                 root, plan_path.name, [str(root / name) for name in names], 30,
             )
             selected = [Path(segment[0]).name for segment in segments]
-            self.assertEqual(selected, [names[0]] * 4)
-            self.assertTrue(all(6.0 <= segment[2] <= 7.5 for segment in segments))
+            self.assertEqual(selected, [names[0], names[0]])
+            self.assertEqual([segment[2] for segment in segments], [2.0, 28.0])
 
-    def test_28_seconds_with_four_stills_is_four_contiguous_seven_second_holds(self):
+    def test_explicit_even_slots_still_cover_the_full_duration(self):
         slots = visual_slot_timeline(28, 4)
         self.assertEqual(len(slots), 4)
         self.assertTrue(all(abs((end - start) - 7.0) < 1e-9 for start, end in slots))
@@ -113,18 +113,26 @@ class BibleRenderCommandTests(unittest.TestCase):
         for previous, current in zip(slots, slots[1:]):
             self.assertAlmostEqual(previous[1], current[0])
 
-    def test_reference_80_scene_timeline_has_no_12_second_final_still(self):
-        self.assertEqual(choose_visual_slot_count(565), 81)
+    def test_voiceover_timeline_is_one_slot_without_cues(self):
+        self.assertEqual(choose_visual_slot_count(565), 1)
         slots = visual_slot_timeline(565)
-        self.assertEqual(len(slots), 81)
-        self.assertTrue(all(6.0 <= end - start <= 7.5 for start, end in slots))
+        self.assertEqual(len(slots), 1)
+        self.assertEqual(slots[0], (0.0, 565.0))
         self.assertAlmostEqual(slots[-1][1], 565.0)
 
-    def test_infeasible_narration_duration_is_rejected_instead_of_shortening_final_still(self):
-        with self.assertRaisesRegex(ValueError, "cannot be divided"):
-            choose_visual_slot_count(16)
-        with self.assertRaisesRegex(ValueError, "6–7.5"):
-            visual_slot_timeline(16)
+    def test_any_positive_narration_duration_is_renderable(self):
+        self.assertEqual(choose_visual_slot_count(16), 1)
+        self.assertEqual(visual_slot_timeline(16), [(0.0, 16.0)])
+
+    def test_visual_timeline_matches_voiceover_cue_boundaries_exactly(self):
+        cues = [
+            {"start": 0.0, "end": 3.25, "text": "first scene"},
+            {"start": 3.25, "end": 11.8, "text": "second scene"},
+        ]
+        self.assertEqual(
+            visual_slot_timeline(11.8, cues=cues),
+            [(0.0, 3.25), (3.25, 11.8)],
+        )
 
     def test_scene_queries_use_only_overlapping_narration_cues(self):
         cues = [
@@ -178,7 +186,7 @@ class BibleRenderCommandTests(unittest.TestCase):
             self.assertEqual([entry["media"] for entry in plan], ["red.jpg", "blue.jpg"])
             self.assertEqual([entry["media"] for entry in ordered_plan], ["red.jpg", "blue.jpg"])
             self.assertTrue(all(entry["matched"] for entry in plan))
-            self.assertTrue(all(6.0 <= entry["end"] - entry["start"] <= 7.5 for entry in plan))
+            self.assertEqual([entry["end"] - entry["start"] for entry in plan], [6.0, 6.0])
 
     def test_unmatched_upload_is_skipped_and_best_matching_still_can_repeat(self):
         class RedSceneClip:
@@ -217,7 +225,7 @@ class BibleRenderCommandTests(unittest.TestCase):
                     [str(image)], [{"start": 0, "end": 12, "text": "Daniel walks"}],
                     duration_seconds=12, require_semantic_match=True,
                 )
-            self.assertEqual([entry["media"] for entry in plan], ["one.jpg", "one.jpg"])
+            self.assertEqual([entry["media"] for entry in plan], ["one.jpg"])
             self.assertTrue(all(entry["matched"] is False for entry in plan))
             self.assertTrue(all("matcher_error" in entry for entry in plan))
 
@@ -245,7 +253,7 @@ class BibleRenderCommandTests(unittest.TestCase):
                     [{"start": 0, "end": 12, "text": "unrelated narration"}],
                     duration_seconds=12, seed=3, require_semantic_match=True,
                 )
-            self.assertEqual([entry["media"] for entry in plan], ["scenic.jpg", "scenic.jpg"])
+            self.assertEqual([entry["media"] for entry in plan], ["scenic.jpg"])
             self.assertTrue(all(entry["matched"] is False for entry in plan))
 
     def test_command_has_slow_motion_calm_transitions_and_ducked_mix(self):

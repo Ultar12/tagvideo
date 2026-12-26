@@ -15,9 +15,6 @@ logger = logging.getLogger(__name__)
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 DEFAULT_MODEL_NAME = "clip-ViT-B-32"
 DEFAULT_MIN_SCORE = 0.18
-MIN_VISUAL_SLOT_SECONDS = 6.0
-MAX_VISUAL_SLOT_SECONDS = 7.5
-TARGET_VISUAL_SLOT_SECONDS = 7.0
 _MODEL = None
 
 
@@ -41,30 +38,36 @@ def _minimum_score() -> float:
 
 
 def choose_visual_slot_count(duration_seconds: float) -> int:
-    """Choose the number of stills from narration length, never upload count."""
+    """Return one whole-duration slot when no narration cues are supplied."""
     duration = _safe_float(duration_seconds, 0.0)
     if duration <= 0:
         raise ValueError("Narration duration must be positive for Bible visual matching.")
-    minimum_count = math.ceil((duration - 1e-9) / MAX_VISUAL_SLOT_SECONDS)
-    maximum_count = math.floor((duration + 1e-9) / MIN_VISUAL_SLOT_SECONDS)
-    if minimum_count > maximum_count:
-        raise ValueError(
-            f"A {duration:.2f}-second narration cannot be divided into visual holds of 6–7.5 seconds. "
-            "Adjust the narration length before rendering."
-        )
-    target_count = max(
-        minimum_count,
-        min(maximum_count, int(round(duration / TARGET_VISUAL_SLOT_SECONDS))),
-    )
-    return target_count
+    return 1
 
 
-def visual_slot_timeline(duration_seconds: float, slot_count: int | None = None) -> list[tuple[float, float]]:
-    """Return contiguous slot boundaries whose lengths sum exactly to narration duration."""
+def visual_slot_timeline(
+    duration_seconds: float,
+    slot_count: int | None = None,
+    cues: Iterable[Any] | None = None,
+) -> list[tuple[float, float]]:
+    """Return visual boundaries that cover the voiceover exactly.
+
+    With narration cues, every cue keeps its original start/end time. Explicit
+    ``slot_count`` remains available for non-Bible callers that want evenly
+    divided slots; otherwise the whole duration is one slot.
+    """
     duration = _safe_float(duration_seconds, 0.0)
+    if cues is not None and slot_count is None:
+        normalised = _normalise_cues(cues, duration)
+        if normalised:
+            boundaries = [(0.0, normalised[0]["start"])] if normalised[0]["start"] > 1e-6 else []
+            boundaries.extend((cue["start"], cue["end"]) for cue in normalised)
+            if boundaries and boundaries[-1][1] < duration - 1e-6:
+                boundaries.append((boundaries[-1][1], duration))
+            return [(start, end) for start, end in boundaries if end - start > 1e-6]
     count = int(slot_count or choose_visual_slot_count(duration))
-    if count < 1 or count * MIN_VISUAL_SLOT_SECONDS > duration + 1e-7 or count * MAX_VISUAL_SLOT_SECONDS < duration - 1e-7:
-        raise ValueError("The requested Bible visual-slot count cannot satisfy the 6–7.5 second hold range.")
+    if count < 1:
+        raise ValueError("The visual-slot count must be positive.")
     return [(duration * index / count, duration * (index + 1) / count) for index in range(count)]
 
 
@@ -112,7 +115,7 @@ def _slot_queries(
     slot_count: int | None = None,
 ) -> list[tuple[float, float, str]]:
     """Build scene queries only from transcript cues overlapping each visual slot."""
-    slots = visual_slot_timeline(duration, slot_count)
+    slots = visual_slot_timeline(duration, slot_count, cues)
     result = []
     for start, end in slots:
         overlapping = [cue for cue in cues if cue["end"] > start and cue["start"] < end]
@@ -211,8 +214,9 @@ def build_visual_plan(
     duration_seconds: float,
     seed: int | None = None,
     require_semantic_match: bool = False,
+    gemma_cache_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Select narration-matched visuals on contiguous 6–7.5-second slots.
+    """Select narration-matched visuals on the exact voiceover timeline.
 
     Strict Bible renders set ``require_semantic_match=True`` so confident
     narration matches are preferred. If a slot has no confident match, the
@@ -231,8 +235,7 @@ def build_visual_plan(
     cue_list = _normalise_cues(cues, duration)
     if require_semantic_match and not cue_list:
         raise RuntimeError("Bible image study cannot verify scene alignment because narration cues are empty.")
-    slot_count = choose_visual_slot_count(duration)
-    slots = _slot_queries(cue_list, duration, slot_count)
+    slots = _slot_queries(cue_list, duration)
     quality = {path: _image_quality(path) for path in paths}
     semantic: list[dict[str, float]] = []
     nonhuman_scores: dict[str, float] = {}
@@ -286,6 +289,30 @@ def build_visual_plan(
             dict(zip(usable_paths, (image_vectors @ text_vector).reshape(-1).tolist()))
             for text_vector in text_vectors
         ]
+        try:
+            from gemma4_matcher import caption_images
+            captions = caption_images(paths, gemma_cache_path or os.environ.get("GEMMA_CAPTION_CACHE"))
+            if captions:
+                caption_vectors = np.asarray(
+                    model.encode(
+                        [captions.get(path, "") for path in usable_paths],
+                        convert_to_numpy=True,
+                        normalize_embeddings=True,
+                        show_progress_bar=False,
+                    ),
+                    dtype=float,
+                )
+                caption_scores = [
+                    dict(zip(usable_paths, (caption_vectors @ text_vector).reshape(-1).tolist()))
+                    for text_vector in text_vectors
+                ]
+                for index in range(len(semantic)):
+                    for path in usable_paths:
+                        semantic[index][path] = (
+                            0.55 * semantic[index][path] + 0.45 * caption_scores[index][path]
+                        )
+        except Exception as exc:
+            logger.warning("Gemma caption matching unavailable: %s", exc)
     except Exception as exc:
         model_error = str(exc)
         logger.warning("Semantic visual matching unavailable: %s", exc)

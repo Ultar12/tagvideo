@@ -24,6 +24,28 @@ VIDEO_ENGINE_TOKEN=the-value-from-tagvideo-.env
 
 The authenticated `POST /v1/jobs` endpoint accepts `operation=join` for video clips, `operation=render` for image/video sequences, `operation=subtitle` for remote transcription plus subtitle burn-in, and `operation=burn_subtitle` to burn a Heroku-generated `.ass` captions file without running Whisper on tagvideo. TG_TAG's `/subtitle` command transcribes on Heroku, then sends the source video and ASS captions to tagvideo for rendering. TG_TAG exposes video joining through `/edit`: use `/edit t` for 2160x3840 4K TikTok portrait or `/edit yt` for 3840x2160 4K YouTube landscape; bare `/edit` keeps the first clip's aspect ratio. Send 2 or more clips in order, optionally upload a music or voiceover track, then send `/done` for sharp action cuts or `/done story` for documentary pacing. Add `t`, `yt`, `tts`, or `mute` to `/done` as needed. Spoken audio is transcribed remotely with cached Whisper tiny word timestamps and burned in as crisp white, outlined PNG captions along the bottom of the video. `/done mute` produces a silent video but still transcribes the original clip audio and burns in the subtitles. The finished video is returned to the Telegram chat.
 
+## Bible image study and timing
+
+Bible visuals follow the supplied voiceover cue boundaries exactly. The
+renderer does not force 6–7.5-second image holds: each selected image starts
+and ends with its narration cue, and short gaps are covered without stretching
+the voiceover or the final still.
+
+When Ollama is available on the EC2 host, image study uses **Gemma 4B only**
+(`gemma4:e4b`). Install Ollama 0.22 or newer and pull the model before the
+first render:
+
+```bash
+curl -fsSL https://ollama.com/install.sh | sh
+ollama pull gemma4:e4b
+```
+
+The renderer captions each uploaded image once and caches the results in the
+job directory as `image_captions.json`. It uses `num_ctx=2048`,
+`num_predict=40`, and `num_thread=8`, then unloads Gemma before FFmpeg starts.
+If Ollama is unavailable, rendering continues with the built-in visual matcher
+and the non-human fallback behavior.
+
 Container startup automatically downloads and caches the configured faster-whisper model, `tiny` by default, in `./model_cache` before Gunicorn starts; later restarts reuse it. Ensure the EC2 instance has outbound internet access for the initial model download. Set `WHISPER_MODEL` to another supported model when needed, or `WHISPER_PRELOAD=0` to skip startup preload.
 
 ## Three Termius setup steps

@@ -8,6 +8,7 @@ faster-whisper==1.2.1
 # retains that API and ships a prebuilt Python 3.12 Linux wheel.
 av==13.1.0
 Pillow
+requests
 
 numpy
 --extra-index-url https://download.pytorch.org/whl/cpu
