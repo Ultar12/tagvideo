@@ -14,6 +14,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import requests
 from flask import Flask, jsonify, request, send_file
 
 app = Flask(__name__)
@@ -113,6 +114,31 @@ def status_for(job_id: str) -> dict:
 @app.get("/health")
 def health():
     return jsonify({"ok": True, "service": "tagvideo", "api": "v1"})
+
+
+@app.post("/v1/ollama/api/chat")
+def ollama_chat_proxy():
+    """Relay authenticated chat requests to Ollama reachable by this host."""
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+        return jsonify({"error": "a JSON chat payload with messages is required"}), 400
+    model = str(payload.get("model") or "")
+    if not model or len(model) > 200 or payload.get("stream"):
+        return jsonify({"error": "a valid model and stream=false are required"}), 400
+    ollama_url = os.getenv("OLLAMA_URL", "http://host.docker.internal:11434").rstrip("/")
+    try:
+        response = requests.post(
+            f"{ollama_url}/api/chat",
+            json=payload,
+            timeout=max(30, int(os.getenv("OLLAMA_PROXY_TIMEOUT", "900"))),
+        )
+        return (response.content, response.status_code, {
+            "Content-Type": response.headers.get("Content-Type", "application/json")
+        })
+    except requests.RequestException as exc:
+        return jsonify({"error": f"Could not reach Ollama on the video host: {str(exc)[:500]}"}), 502
 
 
 @app.post("/v1/jobs")

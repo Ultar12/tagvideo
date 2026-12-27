@@ -50,6 +50,14 @@ Ollama has no authentication by default: do not expose port 11434 to the public
 internet. Restrict access with the host firewall to local/Docker traffic only.
 If Ollama runs at another address, set `OLLAMA_URL` in `.env` to that base URL.
 
+The authenticated `POST /v1/ollama/api/chat` relay lets a remote TG_TAG app,
+including a Heroku dyno, use this host's Ollama without exposing port 11434.
+It uses the same `VIDEO_ENGINE_TOKEN` as the video-job API. Set that same token
+and `VIDEO_ENGINE_URL` on TG_TAG; when `OLLAMA_URL` is not set, TG_TAG routes
+novel-model calls through `${VIDEO_ENGINE_URL}/v1/ollama` automatically.
+This relay is for novel text generation; Bible image captioning continues to
+call Ollama locally from the tagvideo container.
+
 The renderer captions each uploaded image once and caches the results in the
 job directory as `image_captions.json`. It uses `num_ctx=2048`,
 `num_predict=40`, and `num_thread=8`, then unloads Gemma before FFmpeg starts.
