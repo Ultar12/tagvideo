@@ -6,12 +6,10 @@ services:
     env_file:
       - .env
     environment:
-      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      OLLAMA_URL: http://127.0.0.1:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma4:e4b}
+    network_mode: host
     volumes:
       - ./temp:/app/temp
       - ./model_cache:/app/model_cache
-    ports:
-      - "8000:8000"
     command: gunicorn --bind 0.0.0.0:8000 --workers 1 --threads 4 --timeout 3600 api_server:app

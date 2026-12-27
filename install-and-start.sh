@@ -47,12 +47,21 @@ VIDEO_JOBS_DIR=/app/temp/http_jobs
 VIDEO_WORKERS=1
 VIDEO_JOB_TIMEOUT=3600
 VIDEO_MAX_UPLOAD_BYTES=1073741824
+OLLAMA_MODEL=gemma4:e4b
 EOF
   chmod 600 .env
   echo "Created .env with a new VIDEO_ENGINE_TOKEN. Save this token for TG_TAG."
 else
   echo "Using existing .env."
 fi
+
+if ! grep -q '^OLLAMA_MODEL=' .env; then
+  printf '\nOLLAMA_MODEL=gemma4:e4b\n' >> .env
+fi
+OLLAMA_MODEL="$(sed -n 's/^OLLAMA_MODEL=//p' .env | tail -n 1)"
+export OLLAMA_MODEL
+chmod +x ./install-ollama.sh
+./install-ollama.sh
 
 # Use the selected Docker command because the current shell may not yet have
 # the newly added docker group. Future runs work with or without sudo.

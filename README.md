@@ -13,7 +13,7 @@ chmod +x install-and-start.sh
 ./install-and-start.sh
 ```
 
-`install-and-start.sh` installs Docker, Docker Compose, FFmpeg, and the required fonts; enables Docker at boot; creates `.env` with a random `VIDEO_ENGINE_TOKEN` if it does not already exist; builds and starts the container; and waits for `/health` to become ready. It is safe to run again after pulling updates.
+`install-and-start.sh` installs Docker, Docker Compose, FFmpeg, fonts, and Ollama; enables both services at boot; pulls the configured Ollama model (`gemma4:e4b` by default); creates `.env` with a random `VIDEO_ENGINE_TOKEN` if it does not already exist; builds and starts the container; and waits for `/health` to become ready. The model download is about 6.5 GB and is reused on later runs. It is safe to run again after pulling updates.
 
 After it succeeds, copy the generated token from `~/tagvideo/.env`, expose the service through HTTPS, and configure TG_TAG with the HTTPS endpoint and the same token:
 
@@ -32,23 +32,14 @@ not switch images on every short narration cue. The audio and subtitle timeline
 remain unchanged. Bible transitions use fades, fade-to-black, and dissolves;
 they do not fade to white.
 
-When Ollama is available on the Docker host, image study uses **Gemma 4B only**
-(`gemma4:e4b`). This is a local vision-captioning feature for Bible image
-matching, not a general chat or novel-writing backend. Install Ollama 0.22 or
-newer on the host and pull the model before the first render:
-
-```bash
-curl -fsSL https://ollama.com/install.sh | sh
-ollama pull gemma4:e4b
-```
-
-Docker Compose routes the container to `http://host.docker.internal:11434` by
-default (`OLLAMA_URL` in `.env`). On Linux, Docker Compose maps that hostname to
-the host gateway. Ollama must listen on an interface reachable from Docker;
-configure its service with `OLLAMA_HOST=0.0.0.0:11434`, then restart Ollama.
-Ollama has no authentication by default: do not expose port 11434 to the public
-internet. Restrict access with the host firewall to local/Docker traffic only.
-If Ollama runs at another address, set `OLLAMA_URL` in `.env` to that base URL.
+The installer places Ollama on the EC2 host, enables its system service, and
+pulls `gemma4:e4b` (or the model selected by `OLLAMA_MODEL`). Bible image study
+uses Gemma for local image captioning; the authenticated relay also lets a
+remote TG_TAG app generate novel text through the same local model. The Compose
+service uses Linux host networking to reach Ollama at `127.0.0.1:11434`, so
+Ollama stays bound to loopback and port 11434 does not need to be exposed to the
+internet. This setup targets Ubuntu/Debian on Linux EC2; Docker Desktop is not
+supported by this host-network configuration.
 
 The authenticated `POST /v1/ollama/api/chat` relay lets a remote TG_TAG app,
 including a Heroku dyno, use this host's Ollama without exposing port 11434.
@@ -57,6 +48,8 @@ and `VIDEO_ENGINE_URL` on TG_TAG; when `OLLAMA_URL` is not set, TG_TAG routes
 novel-model calls through `${VIDEO_ENGINE_URL}/v1/ollama` automatically.
 This relay is for novel text generation; Bible image captioning continues to
 call Ollama locally from the tagvideo container.
+Set `OLLAMA_MODEL` in `.env` before running setup to choose a different model;
+set the same model name in TG_TAG.
 
 The renderer captions each uploaded image once and caches the results in the
 job directory as `image_captions.json`. It uses `num_ctx=2048`,
