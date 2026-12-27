@@ -32,14 +32,23 @@ not switch images on every short narration cue. The audio and subtitle timeline
 remain unchanged. Bible transitions use fades, fade-to-black, and dissolves;
 they do not fade to white.
 
-When Ollama is available on the EC2 host, image study uses **Gemma 4B only**
-(`gemma4:e4b`). Install Ollama 0.22 or newer and pull the model before the
-first render:
+When Ollama is available on the Docker host, image study uses **Gemma 4B only**
+(`gemma4:e4b`). This is a local vision-captioning feature for Bible image
+matching, not a general chat or novel-writing backend. Install Ollama 0.22 or
+newer on the host and pull the model before the first render:
 
 ```bash
 curl -fsSL https://ollama.com/install.sh | sh
 ollama pull gemma4:e4b
 ```
+
+Docker Compose routes the container to `http://host.docker.internal:11434` by
+default (`OLLAMA_URL` in `.env`). On Linux, Docker Compose maps that hostname to
+the host gateway. Ollama must listen on an interface reachable from Docker;
+configure its service with `OLLAMA_HOST=0.0.0.0:11434`, then restart Ollama.
+Ollama has no authentication by default: do not expose port 11434 to the public
+internet. Restrict access with the host firewall to local/Docker traffic only.
+If Ollama runs at another address, set `OLLAMA_URL` in `.env` to that base URL.
 
 The renderer captions each uploaded image once and caches the results in the
 job directory as `image_captions.json`. It uses `num_ctx=2048`,
