@@ -667,8 +667,10 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         if audio_name:
             beat_audio_path = audio_path
             loop_audio = True
-            music_speed = float(options.get("beat_speed", 0.88))
-            add_reverb = True
+            # The user asked for montage cuts synced to the original track,
+            # not a tempo-shifted soundtrack or slowed source video.
+            music_speed = 1.0
+            add_reverb = False
         elif options.get("keep_source_audio"):
             beat_audio = job_dir / "source_audio.wav"
             run_ffmpeg([

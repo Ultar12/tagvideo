@@ -118,6 +118,8 @@ class SingleVideoBeatEditTests(unittest.TestCase):
             editor.assert_called_once()
             self.assertEqual(editor.call_args.args[:2], (str(video), str(audio)))
             self.assertEqual(editor.call_args.kwargs["loop_audio"], True)
+            self.assertEqual(editor.call_args.kwargs["music_speed"], 1.0)
+            self.assertFalse(editor.call_args.kwargs["add_reverb"])
 
     def test_worker_extracts_video_audio_for_beat_analysis_when_music_is_skipped(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-source-audio-") as temp_dir:
