@@ -23,6 +23,32 @@ def _make_media(path: Path, source: str) -> None:
         raise AssertionError(result.stderr[-1000:])
 
 
+class SingleVideoOffsetFallbackTests(unittest.TestCase):
+    def test_exhausted_highlight_candidates_do_not_wrap_to_replay_same_clip(self):
+        with tempfile.TemporaryDirectory(prefix="tagvideo-no-repeat-offsets-") as temp_dir:
+            temp = Path(temp_dir)
+            with patch("beat_montage._get_duration", return_value=10.0), \
+                 patch("beat_montage.prepare_music_track", return_value=10.0), \
+                 patch("beat_montage.detect_bass_beats", return_value=[2.0, 4.0, 6.0]), \
+                 patch("beat_montage._find_highlight_offsets", return_value=[1.0]), \
+                 patch("beat_montage._render_original_video_segment") as render_segment, \
+                 patch("beat_montage._run"):
+                build_single_video_beat_edit(
+                    "source.mp4",
+                    "music.mp3",
+                    str(temp / "output.mp4"),
+                    work_dir=str(temp / "work"),
+                    loop_audio=True,
+                    width=320,
+                    height=180,
+                    fps=30,
+                )
+
+        source_starts = [call.args[2] for call in render_segment.call_args_list]
+        self.assertEqual(source_starts, [30, 60, 120, 180])
+        self.assertEqual(len(source_starts), len(set(source_starts)))
+
+
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is required")
 class SingleVideoBeatEditTests(unittest.TestCase):
     def test_single_video_keeps_full_duration_and_uses_hard_beat_cuts(self):

@@ -462,7 +462,13 @@ def build_single_video_beat_edit(
         if frame_count <= 0:
             continue
         segment_path = work / f"source_segment_{index:04d}.mp4"
-        source_start_frame = round(highlight_offsets[index % len(highlight_offsets)] * fps)
+        if index < len(highlight_offsets):
+            source_start_frame = round(highlight_offsets[index] * fps)
+        else:
+            # Never wrap to the beginning of the highlight list: that makes
+            # the same footage replay while the soundtrack is still moving.
+            # Continue at the corresponding point in the original timeline.
+            source_start_frame = start_frame
         _render_original_video_segment(
             video_path,
             str(segment_path),
