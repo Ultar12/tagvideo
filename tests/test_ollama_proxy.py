@@ -47,6 +47,18 @@ class OllamaProxyTests(unittest.TestCase):
             timeout=900,
         )
 
+    def test_accepts_raw_json_without_content_type_header(self):
+        upstream = Mock(status_code=200, content=b'{"message":{"content":"Hello"}}', headers={"Content-Type": "application/json"})
+        raw_payload = b'{"model":"gemma4:e4b","stream":false,"messages":[{"role":"user","content":"Hello"}]}'
+        with patch.object(self.api.requests, "post", return_value=upstream) as post:
+            response = self.client.post(
+                "/v1/ollama/api/chat",
+                data=raw_payload,
+                headers={"Authorization": "Bearer test-token"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(post.call_args.kwargs["json"]["model"], "gemma4:e4b")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -122,6 +122,11 @@ def ollama_chat_proxy():
     if not authorized():
         return jsonify({"error": "unauthorized"}), 401
     payload = request.get_json(silent=True)
+    if payload is None:
+        try:
+            payload = json.loads(request.get_data(as_text=True))
+        except (TypeError, ValueError):
+            payload = None
     if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
         return jsonify({"error": "a JSON chat payload with messages is required"}), 400
     model = str(payload.get("model") or "")
