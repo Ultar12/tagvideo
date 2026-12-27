@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from beat_montage import build_single_video_beat_edit
+from beat_montage import build_single_video_beat_edit, _render_original_video_segment
 from remote_worker import render_job
 
 
@@ -61,10 +61,10 @@ class SingleVideoBeatEditTests(unittest.TestCase):
                 )
 
             self.assertEqual(result["beat_cuts"], len(beat_times))
-            self.assertEqual(result["transition"], "clean hard cuts")
+            self.assertEqual(result["transition"], "hard cuts, no zoom or transition effects")
             detect.assert_called_once_with(
                 str(temp / "work" / "timeline_audio.m4a"),
-                min_gap_sec=2.0, sensitivity=0.90, max_gap_sec=3.0,
+                min_gap_sec=0.6, sensitivity=0.86, max_gap_sec=1.5,
             )
             probe = subprocess.run(
                 [
@@ -82,6 +82,16 @@ class SingleVideoBeatEditTests(unittest.TestCase):
             self.assertEqual((video_stream["width"], video_stream["height"]), (320, 180))
             self.assertIn("audio", [stream["codec_type"] for stream in metadata["streams"]])
             self.assertAlmostEqual(float(metadata["format"]["duration"]), 19.0, delta=0.2)
+
+    def test_source_segment_render_has_no_zoom_or_flash_filter(self):
+        with patch("beat_montage._get_duration", return_value=10.0), patch("beat_montage._run") as run:
+            _render_original_video_segment("source.mp4", "segment.mp4", 0, 30, 320, 180, 30)
+
+        command = run.call_args.args[0]
+        video_filter = command[command.index("-vf") + 1]
+        self.assertNotIn("zoom", video_filter.lower())
+        self.assertNotIn("brightness", video_filter.lower())
+        self.assertIn("crop=320:180", video_filter)
 
     def test_worker_routes_single_video_to_full_duration_beat_editor(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-worker-beat-") as temp_dir:

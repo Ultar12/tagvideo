@@ -359,18 +359,11 @@ def _render_original_video_segment(
     fps: int,
     motion_blur: bool = False,
 ) -> None:
-    """Render a sequential source-video range, optionally smearing its first frames."""
+    """Render a source-video excerpt with a static crop for a clean hard cut."""
     start = start_frame / fps
-    # Strong but smooth 100% -> 150% -> 100% push/pull. The cycle restarts
-    # within each beat segment so every beat gets a visible in/out motion.
-    zoom = _escape_expr("1+0.50*(0.5-0.5*cos(2*PI*t/0.9))")
     base = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-        f"crop={width}:{height},"
-        f"scale=w='trunc({width}*({zoom})/2)*2':h='trunc({height}*({zoom})/2)*2':eval=frame,"
-        f"crop={width}:{height}:x='(iw-ow)/2':y='(ih-oh)/2',"
-        f"eq=brightness=0.12:enable='lt(t,0.07)',"
-        f"fps={fps},setsar=1,settb=AVTB,format=yuv420p"
+        f"crop={width}:{height},fps={fps},setsar=1,settb=AVTB,format=yuv420p"
     )
     command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
@@ -409,12 +402,10 @@ def build_single_video_beat_edit(
     height: int = 1920,
     fps: int = 30,
 ) -> dict:
-    """Cut one full-length video at strong bass beats with mostly hard cuts.
+    """Build a full-length beat montage from motion-rich excerpts of one video.
 
-    The video is consumed in chronological order exactly once: beat boundaries
-    split and rejoin the source rather than selecting short excerpts or looping
-    a five-second scene. A single brief entry smear accents one cut, while the
-    output duration follows the complete source video.
+    Excerpts are placed on detected music beats with clean hard cuts. No zoom,
+    pan, flash, or transition effects are applied.
     """
     if not 1 <= fps <= 60:
         raise ValueError("Output frame rate must be between 1 and 60 FPS.")
@@ -444,10 +435,9 @@ def build_single_video_beat_edit(
         "-ar", "48000", str(timeline_audio),
     ])
     _run(fit_audio_command, timeout=900)
-    # Analyze the full soundtrack, but only cut on a strong hit about every
-    # 2–3 seconds so fast music does not trigger rapid-fire edits.
+    # Analyze the full soundtrack and make visible cuts at strong bass hits.
     beats = detect_bass_beats(
-        str(timeline_audio), min_gap_sec=2.0, sensitivity=0.90, max_gap_sec=3.0
+        str(timeline_audio), min_gap_sec=0.6, sensitivity=0.86, max_gap_sec=1.5
     )
 
     total_frames = max(1, round(total_duration * fps))
@@ -459,28 +449,31 @@ def build_single_video_beat_edit(
     })
     boundaries = [0, *beat_frames, total_frames]
     segments: list[Path] = []
-    labels: list[str] = []
-    segment_durations: list[float] = []
+    intervals = [(start, end) for start, end in zip(boundaries, boundaries[1:]) if end > start]
+    max_segment_seconds = max((end - start) / fps for start, end in intervals)
+    highlight_offsets = _find_highlight_offsets(
+        video_path,
+        window_seconds=max_segment_seconds,
+        max_candidates=min(max(48, len(intervals)), 180),
+        min_gap_seconds=max_segment_seconds * 1.1,
+    )
     for index, (start_frame, end_frame) in enumerate(zip(boundaries, boundaries[1:])):
         frame_count = end_frame - start_frame
         if frame_count <= 0:
             continue
         segment_path = work / f"source_segment_{index:04d}.mp4"
-        # Render exactly to the beat boundary. No overlap or transition frames:
-        # the edit uses clean hard cuts only.
-        rendered_frames = frame_count
+        source_start_frame = round(highlight_offsets[index % len(highlight_offsets)] * fps)
         _render_original_video_segment(
             video_path,
             str(segment_path),
-            start_frame,
-            rendered_frames,
+            source_start_frame,
+            frame_count,
             width,
             height,
             fps,
             motion_blur=False,
         )
         segments.append(segment_path)
-        segment_durations.append(rendered_frames / fps)
     if not segments:
         raise RuntimeError("Could not render any source-video segments.")
 
@@ -510,8 +503,9 @@ def build_single_video_beat_edit(
         "duration_sec": round(total_duration, 2),
         "beat_cuts": len(beat_frames),
         "beats": beats,
+        "selected_highlights": len(segments),
         "cut_mode": "bass",
-        "transition": "clean hard cuts",
+        "transition": "hard cuts, no zoom or transition effects",
     }
 
 
@@ -520,6 +514,7 @@ def _find_highlight_offsets(
     *,
     window_seconds: float = 0.85,
     max_candidates: int = 48,
+    min_gap_seconds: float | None = None,
 ) -> list[float]:
     """Score motion peaks and return non-overlapping highlight start offsets."""
     duration = _get_duration(video_path)
@@ -530,18 +525,19 @@ def _find_highlight_offsets(
         "-f", "rawvideo", "-pix_fmt", "gray", "-",
     ], capture_output=True, check=False, timeout=900)
     frame_size = sample_width * sample_height
+    fallback_step = max(window_seconds, min_gap_seconds or 0.0)
     if result.returncode or len(result.stdout) < frame_size * 2:
-        return [max(0.0, min(duration - window_seconds, index * window_seconds))
+        return [max(0.0, min(duration - window_seconds, index * fallback_step))
                 for index in range(max(1, min(max_candidates, int(duration / window_seconds))))]
     frames = np.frombuffer(result.stdout, dtype=np.uint8)
     frames = frames[: (frames.size // frame_size) * frame_size].reshape(-1, sample_height, sample_width)
     motion = np.mean(np.abs(np.diff(frames.astype(np.float32), axis=0)), axis=(1, 2))
     if motion.size == 0 or float(np.max(motion)) <= 0.0:
-        return [max(0.0, min(duration - window_seconds, index * window_seconds))
+        return [max(0.0, min(duration - window_seconds, index * fallback_step))
                 for index in range(max(1, min(max_candidates, int(duration / window_seconds))))]
     order = np.argsort(motion)[::-1]
     starts: list[float] = []
-    min_gap = max(0.45, window_seconds * 0.70)
+    min_gap = max(0.45, min_gap_seconds or window_seconds * 0.70)
     for frame_index in order:
         center = (float(frame_index) + 1.0) / sample_fps
         start = max(0.0, min(duration - window_seconds, center - window_seconds / 2.0))
