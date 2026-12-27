@@ -625,6 +625,37 @@ def _build_highlight_montage(
     return {"output": output_video, "duration_sec": round(min(running_duration, target_duration), 2), "selected_highlights": len(plan), "transition_count": max(0, len(plan) - 1), "cut_mode": "music-beat-highlight"}
 
 
+def _build_montage_cut_boundaries(
+    total_duration: float,
+    beats: list[float],
+    fps: int,
+    minimum_segments: int,
+) -> list[float]:
+    """Keep detected beat cuts and add balanced cuts if needed for all media."""
+    frame_count = max(1, round(total_duration * fps))
+    boundaries = {0, frame_count}
+    for beat in beats:
+        if 0 < beat < total_duration - 0.5:
+            frame = round(beat * fps)
+            if 0 < frame < frame_count:
+                boundaries.add(frame)
+
+    target_segments = min(max(1, minimum_segments), frame_count)
+    while len(boundaries) - 1 < target_segments:
+        ordered = sorted(boundaries)
+        gaps = [
+            (right - left, left, right)
+            for left, right in zip(ordered, ordered[1:])
+            if right - left > 1
+        ]
+        if not gaps:
+            break
+        _, left, right = max(gaps)
+        boundaries.add(left + (right - left) // 2)
+
+    return [frame / fps for frame in sorted(boundaries)]
+
+
 def build_beat_montage(
     media_files: list[str],
     music_path: str,
@@ -657,16 +688,12 @@ def build_beat_montage(
         beats = detect_bass_beats(master_audio)
     else:
         raise ValueError("cut_mode must be 'bass' or 'motif'.")
-    # FFmpeg emits CFR video, so put every cut on an exact frame boundary.
-    # Without this, each segment can round independently and the cumulative
-    # error becomes visible later in a long montage.
-    frame_duration = 1.0 / fps
-    boundaries = [
-        round(timestamp / frame_duration) * frame_duration
-        for timestamp in [0.0] + [beat for beat in beats if beat < total_duration - 0.5] + [total_duration]
-    ]
-    boundaries[-1] = round(total_duration / frame_duration) * frame_duration
-    boundaries = sorted(set(boundaries))
+    # Keep beat-derived cuts, but never let a sparse beat detector collapse a
+    # multi-photo album to one interval (which would use only media_files[0]).
+    # Boundaries are frame-aligned so cumulative CFR rounding stays exact.
+    boundaries = _build_montage_cut_boundaries(
+        total_duration, beats, fps, minimum_segments=len(media_files)
+    )
     intervals = [(boundaries[i], boundaries[i + 1]) for i in range(len(boundaries) - 1)]
     segment_paths: list[str] = []
     segment_durations: list[float] = []
