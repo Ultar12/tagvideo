@@ -26,10 +26,11 @@ The authenticated `POST /v1/jobs` endpoint accepts `operation=join` for video cl
 
 ## Bible image study and timing
 
-Bible visuals follow the supplied voiceover cue boundaries exactly. The
-renderer does not force 6–7.5-second image holds: each selected image starts
-and ends with its narration cue, and short gaps are covered without stretching
-the voiceover or the final still.
+Bible photo changes are guided by the supplied voiceover visual matches, then
+grouped into roughly 8-second holds (usually 7–9 seconds) so the slideshow does
+not switch images on every short narration cue. The audio and subtitle timeline
+remain unchanged. Bible transitions use fades, fade-to-black, and dissolves;
+they do not fade to white.
 
 When Ollama is available on the EC2 host, image study uses **Gemma 4B only**
 (`gemma4:e4b`). Install Ollama 0.22 or newer and pull the model before the

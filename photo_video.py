@@ -233,7 +233,6 @@ BIBLE_AUDIO_BITRATE = "128k"
 BIBLE_XFADE_TRANSITIONS = (
     "fade",
     "fadeblack",
-    "fadewhite",
     "dissolve",
 )
 BIBLE_TRANSITION_SECONDS = 6.0

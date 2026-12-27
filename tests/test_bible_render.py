@@ -13,7 +13,7 @@ from photo_video import (
     build_bible_photo_video_ffmpeg_command,
     build_bible_video_montage_ffmpeg_command,
 )
-from remote_worker import load_visual_plan, render_job
+from remote_worker import load_visual_plan, render_job, retime_still_segments
 from visual_matcher import (
     _slot_queries,
     build_visual_plan,
@@ -23,6 +23,20 @@ from visual_matcher import (
 
 
 class BibleRenderCommandTests(unittest.TestCase):
+    def test_photo_segments_are_grouped_into_about_eight_second_holds(self):
+        segments = [
+            ("one.jpg", 0.0, 2.0, False),
+            ("two.jpg", 0.0, 10.0, False),
+            ("three.jpg", 0.0, 12.0, False),
+        ]
+        retimed = retime_still_segments(segments, duration=24.0)
+        self.assertEqual([segment[0] for segment in retimed], ["two.jpg", "two.jpg", "three.jpg"])
+        self.assertEqual([segment[2] for segment in retimed], [8.0, 8.0, 8.0])
+
+    def test_mixed_video_segments_are_not_retimed(self):
+        segments = [("clip.mp4", 0.0, 3.0, True), ("photo.jpg", 0.0, 5.0, False)]
+        self.assertEqual(retime_still_segments(segments, duration=8.0), segments)
+
     def test_visual_matching_repeats_only_after_unique_images_are_used(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-visual-match-") as temp_dir:
             root = Path(temp_dir)
@@ -290,7 +304,7 @@ class BibleRenderCommandTests(unittest.TestCase):
         self.assertGreater(command.count("one.jpg"), 1)
         output_duration_index = command.index("-t", command.index("-filter_complex"))
         self.assertEqual(command[output_duration_index + 1], "903.000000")
-        self.assertEqual(BIBLE_XFADE_TRANSITIONS, ("fade", "fadeblack", "fadewhite", "dissolve"))
+        self.assertEqual(BIBLE_XFADE_TRANSITIONS, ("fade", "fadeblack", "dissolve"))
 
     def test_rejects_empty_images_or_invalid_audio_levels(self):
         with self.assertRaises(ValueError):

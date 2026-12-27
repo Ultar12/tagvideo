@@ -40,6 +40,7 @@ from visual_matcher import (
 from video_dimensions import get_dimensions_for_aspect, probe_media_dimensions
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+BIBLE_STILL_HOLD_SECONDS = 8.0
 HVID_AUDIO_FILTER = (
     "equalizer=f=100:t=q:w=1:g=1.5,equalizer=f=3500:t=q:w=1:g=1.2,"
     "acompressor=threshold=-20dB:ratio=2:attack=20:release=250:makeup=1dB,"
@@ -224,6 +225,37 @@ def load_visual_plan(
         nearest = min(planned, key=lambda item: abs((item[1] + item[2]) / 2 - cursor))
         segments.append((nearest[0], 0.0, duration - cursor, nearest[3]))
     return segments
+
+
+def retime_still_segments(
+    segments: list[tuple[str, float, float, bool]],
+    duration: float,
+    hold_seconds: float = BIBLE_STILL_HOLD_SECONDS,
+) -> list[tuple[str, float, float, bool]]:
+    """Spread photo changes over roughly eight-second, narration-guided slots."""
+    if not segments or duration <= 0 or hold_seconds <= 0:
+        return segments
+    if any(is_video for _, _, _, is_video in segments):
+        return segments
+
+    slot_count = max(1, round(float(duration) / float(hold_seconds)))
+    timeline: list[tuple[str, float, float]] = []
+    cursor = 0.0
+    for path, _, length, _ in segments:
+        end = cursor + max(0.0, float(length))
+        timeline.append((path, cursor, end))
+        cursor = end
+
+    retimed: list[tuple[str, float, float, bool]] = []
+    for index in range(slot_count):
+        slot_start = float(duration) * index / slot_count
+        slot_end = float(duration) * (index + 1) / slot_count
+        path, _, _ = max(
+            timeline,
+            key=lambda item: max(0.0, min(slot_end, item[2]) - max(slot_start, item[1])),
+        )
+        retimed.append((path, 0.0, slot_end - slot_start, False))
+    return retimed
 
 
 def build_static_photo_audio_command(
@@ -442,6 +474,8 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                     progressed = True
                 if not progressed:
                     raise RuntimeError("Bible visuals have no usable duration.")
+        if all(Path(path).suffix.lower() in IMAGE_EXTS for path in media_paths):
+            segments = retime_still_segments(segments, voiceover_duration)
         render_bible_video_chunked(
             segments, str(output), str(voiceover_path), str(background_music_path),
             duration_seconds=voiceover_duration,
