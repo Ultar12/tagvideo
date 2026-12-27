@@ -12,16 +12,22 @@ class NoBeatRenderTests(unittest.TestCase):
             "source.mp4",
             "output.mp4",
             audio_path="music.mp3",
-            width=1440,
-            height=2560,
+            width=2560,
+            height=1440,
+            youtube_canvas=True,
         )
         joined = " ".join(command)
-        self.assertIn("-map 0:v:0", joined)
+        self.assertIn("-map [vout]", joined)
         self.assertIn("-map 1:a:0", joined)
         self.assertIn("-shortest", command)
-        self.assertIn("1440:2560", joined)
+        self.assertIn("2560:1440", joined)
         self.assertIn("force_original_aspect_ratio=decrease", joined)
-        self.assertIn("pad=1440:2560", joined)
+        self.assertIn("force_original_aspect_ratio=increase", joined)
+        self.assertIn("gblur=sigma=32:steps=2", joined)
+        self.assertIn("overlay=(W-w)/2:(H-h)/2", joined)
+        self.assertIn("-filter_complex", command)
+        self.assertIn("-map", command)
+        self.assertIn("[vout]", command)
         self.assertIn("crop=trunc(iw*0.80/2)*2:trunc(ih*0.80/2)*2", joined)
         self.assertIn("brightness=0.035:contrast=1.10:saturation=1.12", joined)
         self.assertIn("unsharp=5:5:0.45", joined)
@@ -54,8 +60,8 @@ class NoBeatRenderTests(unittest.TestCase):
                         "media": ["source.mp4"],
                         "no_beat_cut": True,
                         "single_video_beat_edit": True,
-                        "width": 1080,
-                        "height": 1920,
+                        "width": 1920,
+                        "height": 1080,
                     },
                 )
 
@@ -118,6 +124,24 @@ class NoBeatRenderTests(unittest.TestCase):
         self.assertNotIn("-stream_loop", command)
         self.assertIn("1440:2560", joined)
         self.assertIn("-profile:v main", joined)
+
+    def test_youtube_canvas_photo_slideshow_uses_blurred_fill_and_contained_foreground(self):
+        with patch("remote_worker.probe_media_duration", return_value=18.0), patch(
+            "remote_worker.probe_media_dimensions", side_effect=[(1080, 1920), (1920, 1080)]
+        ):
+            command = build_static_photo_audio_command(
+                ["portrait.jpg", "landscape.jpg"],
+                "output.mp4",
+                audio_path="voice.wav",
+                width=2560,
+                height=1440,
+                youtube_canvas=True,
+            )
+        joined = " ".join(command)
+        self.assertIn("gblur=sigma=32:steps=2", joined)
+        self.assertIn("overlay=(W-w)/2:(H-h)/2:shortest=1", joined)
+        self.assertIn("scale=2560:1440:force_original_aspect_ratio=increase", joined)
+        self.assertIn("zoompan", joined)
 
     def test_continuous_video_source_audio_is_preserved_without_music(self):
         command = build_continuous_video_command(

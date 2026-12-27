@@ -92,6 +92,7 @@ def build_continuous_video_command(
     target_duration: float | None = None,
     width: int = 1920,
     height: int = 1080,
+    youtube_canvas: bool = False,
 ) -> list[str]:
     """Render one source video continuously, without beat analysis or cuts."""
     if audio_path and keep_source_audio:
@@ -103,21 +104,48 @@ def build_continuous_video_command(
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", video_path]
     if audio_path:
         command.extend(["-stream_loop", "-1", "-i", audio_path])
-    video_filter = (
-        "crop=trunc(iw*0.80/2)*2:trunc(ih*0.80/2)*2:(iw-ow)/2:(ih-oh)/2,"
-        f"scale={int(width)}:{int(height)}:force_original_aspect_ratio=decrease:flags=lanczos,"
-        f"pad={int(width)}:{int(height)}:(ow-iw)/2:(oh-ih)/2:color=black,"
-        "eq=brightness=0.035:contrast=1.10:saturation=1.12,"
-        "unsharp=5:5:0.45:5:5:0.0,setsar=1,format=yuv420p"
-    )
+    escaped_subtitle = None
     if subtitle_path:
-        escaped = str(subtitle_path).replace("\\", "\\\\")
+        escaped_subtitle = str(subtitle_path).replace("\\", "\\\\")
         for char in (":", ",", "'", "[", "]"):
-            escaped = escaped.replace(char, "\\" + char)
-        video_filter += f",ass=filename='{escaped}'"
-    if video_tempo_factor is not None:
-        video_filter += f",setpts=PTS*{float(video_tempo_factor):.9f}"
-    command.extend(["-vf", video_filter, "-map", "0:v:0"])
+            escaped_subtitle = escaped_subtitle.replace(char, "\\" + char)
+
+    if youtube_canvas:
+        video_filter = (
+            "[0:v]split=2[bgsrc][fgsrc];"
+            f"[bgsrc]scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={int(width)}:{int(height)},gblur=sigma=32:steps=2,"
+            "eq=brightness=-0.06:contrast=1.08:saturation=0.90[bg];"
+            "[fgsrc]"
+            "crop=trunc(iw*0.80/2)*2:trunc(ih*0.80/2)*2:(iw-ow)/2:(ih-oh)/2,"
+            f"scale={int(width)}:{int(height)}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            "eq=brightness=0.035:contrast=1.10:saturation=1.12,"
+            "unsharp=5:5:0.45:5:5:0.0[fg];"
+            "[bg][fg]overlay=(W-w)/2:(H-h)/2[canvas]"
+        )
+        current_video = "canvas"
+        if escaped_subtitle:
+            video_filter += f";[{current_video}]ass=filename='{escaped_subtitle}'[captioned]"
+            current_video = "captioned"
+        if video_tempo_factor is not None:
+            video_filter += f";[{current_video}]setpts=PTS*{float(video_tempo_factor):.9f}[timed]"
+            current_video = "timed"
+        video_filter += f";[{current_video}]setsar=1,format=yuv420p[vout]"
+        command.extend(["-filter_complex", video_filter, "-map", "[vout]"])
+    else:
+        video_filter = (
+            "crop=trunc(iw*0.80/2)*2:trunc(ih*0.80/2)*2:(iw-ow)/2:(ih-oh)/2,"
+            f"scale={int(width)}:{int(height)}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={int(width)}:{int(height)}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            "eq=brightness=0.035:contrast=1.10:saturation=1.12,"
+            "unsharp=5:5:0.45:5:5:0.0"
+        )
+        if escaped_subtitle:
+            video_filter += f",ass=filename='{escaped_subtitle}'"
+        if video_tempo_factor is not None:
+            video_filter += f",setpts=PTS*{float(video_tempo_factor):.9f}"
+        video_filter += ",setsar=1,format=yuv420p"
+        command.extend(["-vf", video_filter, "-map", "0:v:0"])
     if audio_path:
         command.extend([
             "-map", "1:a:0", "-af", HVID_AUDIO_FILTER,
@@ -268,6 +296,7 @@ def build_static_photo_audio_command(
     width: int = 1920,
     height: int = 1080,
     fps: int = 30,
+    youtube_canvas: bool = False,
 ) -> list[str]:
     """Render a calm photo slideshow with very slow motion and fade transitions."""
     if not image_paths:
@@ -300,12 +329,30 @@ def build_static_photo_audio_command(
             f"(ih-ih/zoom)*{eased}" if motion in (0, 1) else
             f"(ih-ih/zoom)*(1-{eased})"
         )
-        filters.append(
-            f"[{index}:v]scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase:flags=lanczos,"
-            f"crop={int(width)}:{int(height)},setsar=1,fps={int(fps)},format=yuv420p,"
-            f"zoompan=z='1+0.06*on/{zoom_frames}':x='{x_expression}':y='{y_expression}':"
-            f"d=1:s={int(width)}x{int(height)}:fps={int(fps)},setpts=PTS-STARTPTS[v{index}]"
-        )
+        zoom = f"zoompan=z='1+0.06*on/{zoom_frames}':x='{x_expression}':y='{y_expression}':d=1"
+        if youtube_canvas:
+            source_width, source_height = probe_media_dimensions(image_paths[index])
+            contain_scale = min(int(width) / source_width, int(height) / source_height)
+            foreground_width = max(2, int(source_width * contain_scale) // 2 * 2)
+            foreground_height = max(2, int(source_height * contain_scale) // 2 * 2)
+            filters.extend([
+                f"[{index}:v]split=2[bgsrc{index}][fgsrc{index}]",
+                f"[bgsrc{index}]scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase:flags=lanczos,"
+                f"crop={int(width)}:{int(height)},setsar=1,fps={int(fps)},format=yuv420p,"
+                f"{zoom}:s={int(width)}x{int(height)}:fps={int(fps)},setpts=PTS-STARTPTS,"
+                f"gblur=sigma=32:steps=2[bg{index}]",
+                f"[fgsrc{index}]scale={foreground_width}:{foreground_height}:flags=lanczos,"
+                f"setsar=1,fps={int(fps)},format=yuv420p,{zoom}:"
+                f"s={foreground_width}x{foreground_height}:fps={int(fps)},setpts=PTS-STARTPTS[fg{index}]",
+                f"[bg{index}][fg{index}]overlay=(W-w)/2:(H-h)/2:shortest=1,"
+                f"format=yuv420p,setpts=PTS-STARTPTS[v{index}]",
+            ])
+        else:
+            filters.append(
+                f"[{index}:v]scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase:flags=lanczos,"
+                f"crop={int(width)}:{int(height)},setsar=1,fps={int(fps)},format=yuv420p,"
+                f"{zoom}:s={int(width)}x{int(height)}:fps={int(fps)},setpts=PTS-STARTPTS[v{index}]"
+            )
     video_label = "v0"
     for index in range(1, len(image_paths)):
         next_label = f"joined{index}"
@@ -514,6 +561,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                 subtitle_path=subtitle_path,
                 width=int(options.get("width", 1920)),
                 height=int(options.get("height", 1080)),
+                youtube_canvas=bool(options.get("youtube_canvas", False)),
             ))
             return output
         if len(inputs) != 1:
@@ -534,6 +582,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             target_duration=target_duration,
             width=int(options.get("width", 1920)),
             height=int(options.get("height", 1080)),
+            youtube_canvas=bool(options.get("youtube_canvas", False)),
         ))
         return output
 
