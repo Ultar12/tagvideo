@@ -104,7 +104,7 @@ def build_continuous_video_command(
     if audio_path:
         command.extend(["-stream_loop", "-1", "-i", audio_path])
     video_filter = (
-        "crop=trunc(iw*0.94/2)*2:trunc(ih*0.94/2)*2:(iw-ow)/2:(ih-oh)/2,"
+        "crop=trunc(iw*0.80/2)*2:trunc(ih*0.80/2)*2:(iw-ow)/2:(ih-oh)/2,"
         f"scale={int(width)}:{int(height)}:force_original_aspect_ratio=decrease:flags=lanczos,"
         f"pad={int(width)}:{int(height)}:(ow-iw)/2:(oh-ih)/2:color=black,"
         "eq=brightness=0.035:contrast=1.10:saturation=1.12,"
