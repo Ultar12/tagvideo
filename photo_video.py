@@ -429,7 +429,12 @@ def render_bible_video_chunked(
     voice_delay = f"adelay={int(round(voice_start * 1000))}:all=1," if voice_start > 0 else ""
     music_trim = f"atrim=start={music_trim_start:.6f},asetpts=PTS-STARTPTS," if music_trim_start > 0 else ""
     audio_graph = (
-        "[1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        # Do not use aresample=async here: async compensation inserts silence
+        # for timestamp gaps in voice notes, which becomes an artificial pause
+        # in the Bible narration. Rebuild a continuous sample timeline instead.
+        "[1:a:0]aresample=48000:first_pts=0,"
+        "aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        "asetpts=N/SR/TB,"
         f"{voice_trim}volume={voice_volume:.4f},atrim=duration={duration_seconds:.6f},"
         f"{voice_delay}asetpts=PTS-STARTPTS[voice];"
         "[2:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
