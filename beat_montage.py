@@ -168,6 +168,58 @@ def detect_bass_beats(
     )
 
 
+def detect_percussive_beats(
+    audio_path: str,
+    *,
+    min_gap_sec: float = 0.25,
+    max_gap_sec: float = 0.85,
+    sensitivity: float = 0.68,
+) -> list[float]:
+    """Detect dense kick/snare onsets for true jump-cut edits.
+
+    Single-video dance edits cut on the repeating percussion pulse, not only
+    on the strongest sub-bass hits. Use a wider percussive band and a shorter
+    refractory period so eighth-note/half-beat rhythms are not discarded.
+    """
+    if not 0.0 < sensitivity < 1.0 or min_gap_sec <= 0 or max_gap_sec < min_gap_sec:
+        raise ValueError("Invalid percussive beat detector settings.")
+    sample_rate = 16000
+    raw = subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", audio_path,
+        "-vn", "-af", "highpass=f=70,lowpass=f=4200",
+        "-ac", "1", "-ar", str(sample_rate), "-f", "f32le", "-",
+    ], capture_output=True, timeout=900, check=False)
+    if raw.returncode:
+        detail = (raw.stderr or b"").decode(errors="replace").strip()
+        raise RuntimeError(f"Could not analyze percussion: {detail[-800:]}")
+    samples = np.frombuffer(raw.stdout, dtype=np.float32)
+    hop = 160  # 10 ms at 16 kHz
+    usable = (samples.size // hop) * hop
+    if usable == 0:
+        return []
+    frames = samples[:usable].reshape(-1, hop)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    rms = np.convolve(rms, np.ones(3, dtype=np.float32) / 3.0, mode="same")
+    flux = np.maximum(0.0, np.diff(rms, prepend=rms[0]))
+    peak = float(np.max(flux))
+    if peak <= 0:
+        return []
+    threshold = float(np.quantile(flux, sensitivity))
+    candidates = [
+        (index * hop / sample_rate, float(flux[index]))
+        for index in range(1, len(flux) - 1)
+        if flux[index] >= threshold
+        and flux[index] >= flux[index - 1]
+        and flux[index] > flux[index + 1]
+    ]
+    return _select_spaced_cut_times(
+        candidates,
+        min_gap_sec=min_gap_sec,
+        max_gap_sec=max_gap_sec,
+        max_count=MAX_BEATS,
+    )
+
+
 def find_repeating_music_cuts(
     music_path: str,
     min_loop_sec: float = 2.0,
@@ -369,11 +421,7 @@ def _render_original_video_segment(
     start = start_frame / fps
     base = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-        f"crop={width}:{height},"
-        f"scale=w='trunc({width}*(1+0.10*if(lt(t,0.22),1-t/0.22,0))/2)*2':"
-        f"h='trunc({height}*(1+0.10*if(lt(t,0.22),1-t/0.22,0))/2)*2':eval=frame,"
-        f"crop={width}:{height},"
-        f"fps={fps},setsar=1,settb=AVTB,format=yuv420p"
+        f"crop={width}:{height},fps={fps},setsar=1,settb=AVTB,format=yuv420p"
     )
     command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
@@ -414,8 +462,9 @@ def build_single_video_beat_edit(
 ) -> dict:
     """Build a full-length beat montage from motion-rich excerpts of one video.
 
-    Excerpts are placed on detected music beats with clean hard cuts. No zoom,
-    pan, flash, or transition effects are applied.
+    The source is split into real temporal excerpts at dense percussive beats
+    and joined with hard cuts. No zoom, pan, flash, or transition effects are
+    applied.
     """
     if not 1 <= fps <= 60:
         raise ValueError("Output frame rate must be between 1 and 60 FPS.")
@@ -445,10 +494,9 @@ def build_single_video_beat_edit(
         "-ar", "48000", str(timeline_audio),
     ])
     _run(fit_audio_command, timeout=900)
-    # Analyze the full soundtrack and make visible cuts at strong bass hits.
-    beats = detect_bass_beats(
-        str(timeline_audio), min_gap_sec=0.6, sensitivity=0.86, max_gap_sec=1.5
-    )
+    # Analyze the repeating kick/snare pulse, not only the strongest bass hits.
+    # The reference jump-cut edit lands cuts about every half second.
+    beats = detect_percussive_beats(str(timeline_audio))
 
     total_frames = max(1, round(total_duration * fps))
     beat_frames = sorted({
@@ -460,25 +508,25 @@ def build_single_video_beat_edit(
     boundaries = [0, *beat_frames, total_frames]
     segments: list[Path] = []
     intervals = [(start, end) for start, end in zip(boundaries, boundaries[1:]) if end > start]
-    max_segment_seconds = max((end - start) / fps for start, end in intervals)
-    highlight_offsets = _find_highlight_offsets(
-        video_path,
-        window_seconds=max_segment_seconds,
-        max_candidates=min(max(48, len(intervals)), 180),
-        min_gap_seconds=max_segment_seconds * 1.1,
+    source_duration = _get_duration(video_path)
+    # Keep source time strictly chronological. If the source is longer than
+    # the requested output, spend the available excess as short removals at
+    # beat boundaries; never jump backward to a motion-highlight candidate.
+    available_removed_time = max(0.0, source_duration - total_duration)
+    skip_per_boundary = min(
+        0.12,
+        available_removed_time / max(1, len(intervals) - 1),
     )
+    source_cursor_frame = 0
     for index, (start_frame, end_frame) in enumerate(zip(boundaries, boundaries[1:])):
         frame_count = end_frame - start_frame
         if frame_count <= 0:
             continue
         segment_path = work / f"source_segment_{index:04d}.mp4"
-        if index < len(highlight_offsets):
-            source_start_frame = round(highlight_offsets[index] * fps)
-        else:
-            # Never wrap to the beginning of the highlight list: that makes
-            # the same footage replay while the soundtrack is still moving.
-            # Continue at the corresponding point in the original timeline.
-            source_start_frame = start_frame
+        source_start_frame = min(
+            source_cursor_frame,
+            max(0, round(source_duration * fps) - frame_count),
+        )
         _render_original_video_segment(
             video_path,
             str(segment_path),
@@ -490,6 +538,9 @@ def build_single_video_beat_edit(
             motion_blur=False,
         )
         segments.append(segment_path)
+        source_cursor_frame = source_start_frame + frame_count
+        if index < len(intervals) - 1:
+            source_cursor_frame += round(skip_per_boundary * fps)
     if not segments:
         raise RuntimeError("Could not render any source-video segments.")
 
@@ -519,9 +570,9 @@ def build_single_video_beat_edit(
         "duration_sec": round(total_duration, 2),
         "beat_cuts": len(beat_frames),
         "beats": beats,
-        "selected_highlights": len(segments),
-        "cut_mode": "bass",
-        "transition": "hard cuts with 10% settling punch-in and no flash",
+        "selected_highlights": 0,
+        "cut_mode": "percussive",
+        "transition": "true temporal jump cuts joined on dense percussion beats",
     }
 
 

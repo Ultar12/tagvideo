@@ -24,12 +24,12 @@ def _make_media(path: Path, source: str) -> None:
 
 
 class SingleVideoOffsetFallbackTests(unittest.TestCase):
-    def test_exhausted_highlight_candidates_do_not_wrap_to_replay_same_clip(self):
+    def test_source_segments_progress_monotonically_without_highlight_replay(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-no-repeat-offsets-") as temp_dir:
             temp = Path(temp_dir)
             with patch("beat_montage._get_duration", return_value=10.0), \
                  patch("beat_montage.prepare_music_track", return_value=10.0), \
-                 patch("beat_montage.detect_bass_beats", return_value=[2.0, 4.0, 6.0]), \
+                 patch("beat_montage.detect_percussive_beats", return_value=[2.0, 4.0, 6.0]), \
                  patch("beat_montage._find_highlight_offsets", return_value=[1.0]), \
                  patch("beat_montage._render_original_video_segment") as render_segment, \
                  patch("beat_montage._run"):
@@ -45,7 +45,7 @@ class SingleVideoOffsetFallbackTests(unittest.TestCase):
                 )
 
         source_starts = [call.args[2] for call in render_segment.call_args_list]
-        self.assertEqual(source_starts, [30, 60, 120, 180])
+        self.assertEqual(source_starts, [0, 60, 120, 180])
         self.assertEqual(len(source_starts), len(set(source_starts)))
 
 
@@ -71,7 +71,7 @@ class SingleVideoBeatEditTests(unittest.TestCase):
             _make_media(music, "sine=frequency=70:sample_rate=48000:duration=2.0")
 
             beat_times = [2.03, 4.51, 7.04, 9.52, 12.04, 14.52, 17.04]
-            with patch("beat_montage.detect_bass_beats", return_value=beat_times) as detect:
+            with patch("beat_montage.detect_percussive_beats", return_value=beat_times) as detect:
                 output = temp / "edited.mp4"
                 result = build_single_video_beat_edit(
                     str(video),
@@ -87,11 +87,8 @@ class SingleVideoBeatEditTests(unittest.TestCase):
                 )
 
             self.assertEqual(result["beat_cuts"], len(beat_times))
-            self.assertEqual(result["transition"], "hard cuts, no zoom or transition effects")
-            detect.assert_called_once_with(
-                str(temp / "work" / "timeline_audio.m4a"),
-                min_gap_sec=0.6, sensitivity=0.86, max_gap_sec=1.5,
-            )
+            self.assertEqual(result["transition"], "true temporal jump cuts joined on dense percussion beats")
+            detect.assert_called_once_with(str(temp / "work" / "timeline_audio.m4a"))
             probe = subprocess.run(
                 [
                     "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height",
