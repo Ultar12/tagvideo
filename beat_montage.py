@@ -361,10 +361,10 @@ def _render_original_video_segment(
 ) -> None:
     """Render a source excerpt with a hard-cut beat impact.
 
-    The reference /video style uses no dissolves or wipes: every music cut is
-    a clean edit, with a two-frame exposure hit and a short 10% punch-in that
-    settles back to the normal framing. Keep the source motion intact after
-    that impact instead of adding a slideshow transition.
+    The reference /video style uses no dissolves, wipes, or flashes: every
+    music cut is clean, with only a short 10% punch-in that settles back to
+    the normal framing. Keep the source motion intact after that impact
+    instead of adding a slideshow transition.
     """
     start = start_frame / fps
     base = (
@@ -373,9 +373,6 @@ def _render_original_video_segment(
         f"scale=w='trunc({width}*(1+0.10*if(lt(t,0.22),1-t/0.22,0))/2)*2':"
         f"h='trunc({height}*(1+0.10*if(lt(t,0.22),1-t/0.22,0))/2)*2':eval=frame,"
         f"crop={width}:{height},"
-        # Approximately two frames at 30 fps: a restrained white exposure hit
-        # that lands on the cut without washing out the whole shot.
-        "eq=brightness=0.38:enable='lt(t,0.067)',"
         f"fps={fps},setsar=1,settb=AVTB,format=yuv420p"
     )
     command = [
@@ -524,7 +521,7 @@ def build_single_video_beat_edit(
         "beats": beats,
         "selected_highlights": len(segments),
         "cut_mode": "bass",
-        "transition": "hard cuts with 2-frame white impact flash and 10% settling punch-in",
+        "transition": "hard cuts with 10% settling punch-in and no flash",
     }
 
 
