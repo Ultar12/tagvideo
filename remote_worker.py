@@ -301,6 +301,8 @@ def build_static_photo_audio_command(
     """Render a calm photo slideshow with very slow motion and fade transitions."""
     if not image_paths:
         raise ValueError("At least one photo is required for a slideshow.")
+    if not isinstance(fps, int) or not 1 <= fps <= 60:
+        raise ValueError("Output frame rate must be between 1 and 60 FPS.")
     total_duration = probe_media_duration(audio_path) if audio_path else max(1.0, float(seconds_per_photo)) * len(image_paths)
     # Extend the still-picture timeline slightly beyond the audio so frame-rate
     # rounding cannot make -shortest shave off the end of the supplied track.
@@ -339,19 +341,22 @@ def build_static_photo_audio_command(
                 f"[{index}:v]split=2[bgsrc{index}][fgsrc{index}]",
                 f"[bgsrc{index}]scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase:flags=lanczos,"
                 f"crop={int(width)}:{int(height)},setsar=1,fps={int(fps)},format=yuv420p,"
-                f"{zoom}:s={int(width)}x{int(height)}:fps={int(fps)},setpts=PTS-STARTPTS,"
+                f"{zoom}:s={int(width)}x{int(height)}:fps={int(fps)},"
+                f"fps={int(fps)},settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,format=yuv420p,"
                 f"gblur=sigma=32:steps=2[bg{index}]",
                 f"[fgsrc{index}]scale={foreground_width}:{foreground_height}:flags=lanczos,"
                 f"setsar=1,fps={int(fps)},format=yuv420p,{zoom}:"
-                f"s={foreground_width}x{foreground_height}:fps={int(fps)},setpts=PTS-STARTPTS[fg{index}]",
+                f"s={foreground_width}x{foreground_height}:fps={int(fps)},"
+                f"fps={int(fps)},settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,format=yuv420p[fg{index}]",
                 f"[bg{index}][fg{index}]overlay=(W-w)/2:(H-h)/2:shortest=1,"
-                f"format=yuv420p,setpts=PTS-STARTPTS[v{index}]",
+                f"fps={int(fps)},settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,format=yuv420p[v{index}]",
             ])
         else:
             filters.append(
                 f"[{index}:v]scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase:flags=lanczos,"
                 f"crop={int(width)}:{int(height)},setsar=1,fps={int(fps)},format=yuv420p,"
-                f"{zoom}:s={int(width)}x{int(height)}:fps={int(fps)},setpts=PTS-STARTPTS[v{index}]"
+                f"{zoom}:s={int(width)}x{int(height)}:fps={int(fps)},"
+                f"fps={int(fps)},settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,format=yuv420p[v{index}]"
             )
     video_label = "v0"
     for index in range(1, len(image_paths)):
@@ -360,7 +365,8 @@ def build_static_photo_audio_command(
         filters.append(
             f"[{video_label}][v{index}]xfade=transition="
             f"{('fade', 'fadeblack', 'fadewhite', 'dissolve')[(index - 1) % 4]}:"
-            f"duration={transition_seconds:.3f}:offset={offset:.6f}[{next_label}]"
+            f"duration={transition_seconds:.3f}:offset={offset:.6f},"
+            f"fps={int(fps)},settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,format=yuv420p[{next_label}]"
         )
         video_label = next_label
     if subtitle_path:
@@ -379,7 +385,7 @@ def build_static_photo_audio_command(
         command.append("-an")
     command.extend([
         "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-profile:v", "main", "-pix_fmt", "yuv420p",
-        "-r", str(fps), "-movflags", "+faststart", output_path,
+        "-r", str(fps), "-fps_mode", "cfr", "-movflags", "+faststart", output_path,
     ])
     return command
 
