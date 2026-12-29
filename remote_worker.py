@@ -342,22 +342,24 @@ def build_static_photo_audio_command(
                 f"[bgsrc{index}]scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase:flags=lanczos,"
                 f"crop={int(width)}:{int(height)},setsar=1,fps={int(fps)},format=yuv420p,"
                 f"{zoom}:s={int(width)}x{int(height)}:fps={int(fps)},"
-                f"fps={int(fps)},settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,format=yuv420p,"
+                f"settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,fps={int(fps)},format=yuv420p,"
                 f"gblur=sigma=32:steps=2[bg{index}]",
                 f"[fgsrc{index}]scale={foreground_width}:{foreground_height}:flags=lanczos,"
                 f"setsar=1,fps={int(fps)},format=yuv420p,{zoom}:"
                 f"s={foreground_width}x{foreground_height}:fps={int(fps)},"
-                f"fps={int(fps)},settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,format=yuv420p[fg{index}]",
+                f"settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,fps={int(fps)},format=yuv420p[fg{index}]",
                 f"[bg{index}][fg{index}]overlay=(W-w)/2:(H-h)/2:shortest=1,"
-                f"fps={int(fps)},settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,format=yuv420p[v{index}]",
+                f"settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,fps={int(fps)},format=yuv420p[v{index}]",
             ])
         else:
             filters.append(
                 f"[{index}:v]scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase:flags=lanczos,"
                 f"crop={int(width)}:{int(height)},setsar=1,fps={int(fps)},format=yuv420p,"
                 f"{zoom}:s={int(width)}x{int(height)}:fps={int(fps)},"
-                f"fps={int(fps)},settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,format=yuv420p[v{index}]"
+                f"settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,fps={int(fps)},format=yuv420p[v{index}]"
             )
+    # FFmpeg 7.x may clear the negotiated rate after setpts; keep fps last
+    # before each xfade and after every chained xfade output.
     video_label = "v0"
     for index in range(1, len(image_paths)):
         next_label = f"joined{index}"
@@ -366,7 +368,7 @@ def build_static_photo_audio_command(
             f"[{video_label}][v{index}]xfade=transition="
             f"{('fade', 'fadeblack', 'fadewhite', 'dissolve')[(index - 1) % 4]}:"
             f"duration={transition_seconds:.3f}:offset={offset:.6f},"
-            f"fps={int(fps)},settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,format=yuv420p[{next_label}]"
+            f"settb=expr=1/{int(fps)},setpts=PTS-STARTPTS,fps={int(fps)},format=yuv420p[{next_label}]"
         )
         video_label = next_label
     if subtitle_path:

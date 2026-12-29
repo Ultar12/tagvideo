@@ -121,13 +121,13 @@ class NoBeatRenderTests(unittest.TestCase):
         self.assertIn("9.125000", command)
         self.assertIn("zoompan=z='1+0.06*on/273'", joined)
         self.assertIn("xfade=transition=fade:duration=1.500:offset=7.625000", joined)
-        self.assertIn("fps=30,settb=expr=1/30,setpts=PTS-STARTPTS,format=yuv420p", joined)
+        self.assertIn("settb=expr=1/30,setpts=PTS-STARTPTS,fps=30,format=yuv420p", joined)
         self.assertIn("-fps_mode cfr", joined)
         self.assertNotIn("-stream_loop", command)
         self.assertIn("1440:2560", joined)
         self.assertIn("-profile:v main", joined)
 
-    def test_fifty_photo_slideshow_normalizes_all_cascade_xfade_streams(self):
+    def test_fifty_photo_slideshow_restores_fps_after_each_setpts_for_xfade(self):
         images = [f"photo-{index}.jpg" for index in range(50)]
         with patch("remote_worker.probe_media_duration", return_value=30.0):
             command = build_static_photo_audio_command(
@@ -137,7 +137,8 @@ class NoBeatRenderTests(unittest.TestCase):
         graph = command[command.index("-filter_complex") + 1]
         self.assertEqual(graph.count("xfade=transition="), 49)
         self.assertEqual(graph.count("settb=expr=1/24"), 99)
-        self.assertIn("fps=24,settb=expr=1/24,setpts=PTS-STARTPTS,format=yuv420p", graph)
+        self.assertEqual(graph.count("setpts=PTS-STARTPTS,fps=24,format=yuv420p"), 99)
+        self.assertIn("settb=expr=1/24,setpts=PTS-STARTPTS,fps=24,format=yuv420p", graph)
         self.assertIn("-fps_mode", command)
         self.assertEqual(command[command.index("-fps_mode") + 1], "cfr")
 
