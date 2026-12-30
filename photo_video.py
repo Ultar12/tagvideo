@@ -245,8 +245,55 @@ BIBLE_EFFECT_FILTERS = (
 )
 
 
+def _capcut_layout_graph(
+    layout: str,
+    width: int,
+    height: int,
+    fps: int,
+    render_frames: int,
+    *,
+    is_video: bool,
+) -> str | None:
+    """Build an opt-in CapCut composition graph; Bible keeps its legacy filters."""
+    if layout not in {"inset_blur", "split_detail"}:
+        return None
+    half_width = max(2, (int(width) // 2) // 2 * 2)
+    inset_width = max(2, int(width * 0.80) // 2 * 2)
+    inset_height = max(2, int(height * 0.80) // 2 * 2)
+    if layout == "inset_blur":
+        graph = (
+            f"[0:v]split=2[bgsrc][fgsrc];"
+            f"[bgsrc]scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={width}:{height},gblur=sigma=24:steps=2,eq=brightness=-0.08:saturation=0.82[bg];"
+            f"[fgsrc]scale={inset_width}:{inset_height}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={inset_width}:{inset_height}:(ow-iw)/2:(oh-ih)/2:color=black[fg];"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
+        )
+    else:
+        graph = (
+            f"[0:v]split=2[wholesrc][detailsrc];"
+            f"[wholesrc]scale={half_width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={half_width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x101820[left];"
+            f"[detailsrc]scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={half_width}:{height}:(iw-ow)/2:(ih-oh)/2[right];"
+            f"[left][right]hstack=inputs=2,setsar=1"
+        )
+    if is_video:
+        graph += (
+            f",fps={fps},settb=AVTB,setpts=PTS-STARTPTS,"
+            f"tpad=stop_mode=clone:stop_duration={BIBLE_TRANSITION_SECONDS:.3f},format=yuv420p[v]"
+        )
+    else:
+        graph += (
+            f",fps={fps},zoompan=z='1+0.08*on/{max(1, render_frames - 1)}':"
+            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={render_frames}:"
+            f"s={width}x{height}:fps={fps},setsar=1,format=yuv420p[v]"
+        )
+    return graph
+
+
 def render_bible_video_chunked(
-    segments: Sequence[tuple[str, float, float, bool]],
+    segments: Sequence[tuple],
     output_path: str,
     voiceover_path: str,
     background_music_path: str,
@@ -263,6 +310,7 @@ def render_bible_video_chunked(
     progress_callback: Callable[[int, str], None] | None = None,
     voiceover_start_seconds: float = 0.0,
     music_trim_start_seconds: float = 0.0,
+    capcut_layouts: bool = False,
 ) -> None:
     """Render Bible visuals in bounded-memory chunks instead of one huge xfade graph.
 
@@ -288,13 +336,40 @@ def render_bible_video_chunked(
     rendered: list[Path] = []
     rendered_lengths: list[float] = []
     total_segments = len(segments)
-    for index, (source, start, length, is_video) in enumerate(segments):
+    for index, segment in enumerate(segments):
+        source, start, length, is_video = segment[:4]
+        layout = str(segment[4]) if capcut_layouts and len(segment) > 4 else "full_bleed"
         clip = work / f"bible_segment_{index:04d}.mp4"
         length = max(0.05, float(length))
+        render_length = length + BIBLE_TRANSITION_SECONDS
+        render_frames = max(1, round(render_length * fps))
+        layout_graph = _capcut_layout_graph(
+            layout, width, height, fps, render_frames, is_video=bool(is_video)
+        ) if capcut_layouts else None
+        if layout_graph:
+            command = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            ]
+            if is_video:
+                command.extend(["-ss", f"{max(0.0, float(start)):.6f}", "-t", f"{render_length:.6f}"])
+            command.extend([
+                "-i", source, "-filter_complex", layout_graph, "-map", "[v]",
+            ])
+            if not is_video:
+                command.extend(["-frames:v", str(render_frames)])
+            command.extend([
+                "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0",
+                "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
+            ])
+            run(command)
+            rendered.append(clip)
+            rendered_lengths.append(length)
+            if progress_callback:
+                progress_callback(round((index + 1) / total_segments * 55), "Rendering CapCut storyboard layouts")
+            continue
         if is_video:
             # Give video segments the same motion tail as stills so a short
             # narration cue cannot force FFmpeg to shorten the next dissolve.
-            render_length = length + BIBLE_TRANSITION_SECONDS
             effect_filter = BIBLE_EFFECT_FILTERS[index % len(BIBLE_EFFECT_FILTERS)]
             command = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
@@ -312,9 +387,7 @@ def render_bible_video_chunked(
             # Render a moving tail beyond the semantic hold. The tail is used
             # during the crossfade so the zoom continues while the next image
             # enters instead of freezing on the last frame.
-            render_length = length + BIBLE_TRANSITION_SECONDS
             motion = index % 8
-            render_frames = max(1, round(render_length * fps))
             progress = f"min(on/{max(1, render_frames - 1)},1)"
             # Smoothstep easing removes the linear-motion jerk at the start
             # and end of each Ken Burns move.

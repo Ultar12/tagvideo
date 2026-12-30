@@ -10,12 +10,15 @@ from PIL import Image
 
 from photo_video import (
     BIBLE_XFADE_TRANSITIONS,
+    _capcut_layout_graph,
     build_bible_photo_video_ffmpeg_command,
     build_bible_video_montage_ffmpeg_command,
 )
 from remote_worker import load_visual_plan, render_job, retime_still_segments
 from visual_matcher import (
+    _capcut_story_beats,
     _slot_queries,
+    build_capcut_visual_plan,
     build_visual_plan,
     choose_visual_slot_count,
     visual_slot_timeline,
@@ -78,6 +81,61 @@ class BibleRenderCommandTests(unittest.TestCase):
             self.assertAlmostEqual(segments[0][2], 2.0)
             self.assertEqual(sum(item[2] for item in segments), 12.0)
             self.assertEqual([item[2] for item in segments], [2.0, 2.0, 8.0])
+
+    def test_capcut_groups_short_transcript_cues_into_sentence_beats(self):
+        cues = [
+            {"start": 0.0, "end": 4.0, "text": "Look closely at this moment."},
+            {"start": 4.0, "end": 8.0, "text": "The story changes here."},
+            {"start": 8.0, "end": 14.0, "text": "John 3:16 describes the promise."},
+        ]
+        beats = _capcut_story_beats(cues, 14.0)
+        self.assertEqual(len(beats), 2)
+        self.assertEqual((beats[0]["start"], beats[0]["end"]), (0.0, 8.0))
+        self.assertIn("Look closely", beats[0]["text"])
+        self.assertEqual((beats[1]["start"], beats[1]["end"]), (8.0, 14.0))
+
+    def test_capcut_plan_assigns_narration_roles_and_varied_layouts(self):
+        cues = [
+            {"start": 0.0, "end": 4.0, "text": "Look closely at this moment."},
+            {"start": 4.0, "end": 8.0, "text": "The story changes here."},
+            {"start": 8.0, "end": 14.0, "text": "John 3:16 describes the promise."},
+        ]
+        with tempfile.TemporaryDirectory(prefix="tagvideo-capcut-plan-") as temp_dir:
+            root = Path(temp_dir)
+            image_paths = []
+            for name, color in (("one.jpg", "red"), ("two.jpg", "blue")):
+                path = root / name
+                Image.new("RGB", (320, 320), color).save(path)
+                image_paths.append(str(path))
+            with patch("visual_matcher._get_model", side_effect=RuntimeError("offline")):
+                plan = build_capcut_visual_plan(image_paths, cues, duration_seconds=14.0, seed=7)
+            self.assertEqual([entry["section_type"] for entry in plan], ["hook", "scripture"])
+            self.assertEqual([entry["layout"] for entry in plan], ["inset_blur", "split_detail"])
+            self.assertTrue(all(entry["beat_text"] for entry in plan))
+
+    def test_visual_plan_can_preserve_capcut_layout_metadata(self):
+        with tempfile.TemporaryDirectory(prefix="tagvideo-capcut-metadata-") as temp_dir:
+            root = Path(temp_dir)
+            image = root / "one.jpg"
+            image.touch()
+            plan_path = root / "plan.json"
+            plan_path.write_text(
+                '[{"media":"one.jpg","start":0,"end":5,"layout":"inset_blur"}]',
+                encoding="utf-8",
+            )
+            segments = load_visual_plan(
+                root, plan_path.name, [str(image)], 5, include_layout=True,
+            )
+            self.assertEqual(segments, [(str(image), 0.0, 5.0, False, "inset_blur")])
+
+    def test_capcut_layout_graphs_create_inset_and_split_compositions(self):
+        inset = _capcut_layout_graph("inset_blur", 1920, 1080, 24, 120, is_video=False)
+        split = _capcut_layout_graph("split_detail", 1920, 1080, 24, 120, is_video=False)
+        self.assertIn("gblur", inset)
+        self.assertIn("overlay", inset)
+        self.assertIn("hstack=inputs=2", split)
+        self.assertIn("zoompan", split)
+        self.assertIsNone(_capcut_layout_graph("full_bleed", 1920, 1080, 24, 120, is_video=False))
 
     def test_raw_plan_is_shifted_before_rebuilding_the_audible_timeline(self):
         with tempfile.TemporaryDirectory(prefix="tagvideo-trimmed-plan-") as temp_dir:

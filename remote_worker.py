@@ -35,6 +35,7 @@ from photo_video import (
 )
 from video_enhancer import build_enhance_filter, strip_metadata_flags
 from visual_matcher import (
+    build_capcut_visual_plan,
     build_visual_plan,
 )
 from video_dimensions import get_dimensions_for_aspect, probe_media_dimensions
@@ -202,7 +203,8 @@ def load_visual_plan(
     duration: float,
     *,
     timeline_offset: float = 0.0,
-) -> list[tuple[str, float, float, bool]]:
+    include_layout: bool = False,
+) -> list[tuple]:
     """Preserve matched scene assignments on the exact voiceover timeline."""
     plan_path = job_dir / plan_name
     if not plan_path.is_file():
@@ -214,7 +216,7 @@ def load_visual_plan(
     if not isinstance(entries, list):
         raise RuntimeError("The visual matching plan must contain a list.")
     by_name = {Path(path).name: path for path in media_paths}
-    planned: list[tuple[str, float, float, bool]] = []
+    planned: list[tuple] = []
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -232,26 +234,31 @@ def load_visual_plan(
         if length <= 0.05:
             continue
         is_video = Path(path).suffix.lower() not in IMAGE_EXTS
-        planned.append((path, start, end, is_video))
+        layout = str(entry.get("layout", "full_bleed"))
+        if layout not in {"full_bleed", "inset_blur", "split_detail"}:
+            layout = "full_bleed"
+        planned.append((path, start, end, is_video, layout) if include_layout else (path, start, end, is_video))
     if not planned:
         raise RuntimeError("The visual matching plan did not contain usable visuals.")
 
-    segments: list[tuple[str, float, float, bool]] = []
+    segments: list[tuple] = []
     cursor = 0.0
-    for path, start, end, is_video in sorted(planned, key=lambda item: (item[1], item[2])):
+    for item in sorted(planned, key=lambda value: (value[1], value[2])):
+        path, start, end, is_video = item[:4]
+        layout = item[4] if include_layout else "full_bleed"
         if start > cursor + 1e-6:
             nearest = min(planned, key=lambda item: abs((item[1] + item[2]) / 2 - (cursor + start) / 2))
-            segments.append((nearest[0], 0.0, start - cursor, nearest[3]))
+            segments.append((nearest[0], 0.0, start - cursor, nearest[3], nearest[4]) if include_layout else (nearest[0], 0.0, start - cursor, nearest[3]))
         actual_start = max(cursor, start)
         actual_end = min(float(duration), end)
         if actual_end > actual_start + 0.05:
-            segments.append((path, 0.0, actual_end - actual_start, is_video))
+            segments.append((path, 0.0, actual_end - actual_start, is_video, layout) if include_layout else (path, 0.0, actual_end - actual_start, is_video))
             cursor = actual_end
         if cursor >= duration - 1e-6:
             break
     if cursor < duration - 1e-6:
         nearest = min(planned, key=lambda item: abs((item[1] + item[2]) / 2 - cursor))
-        segments.append((nearest[0], 0.0, duration - cursor, nearest[3]))
+        segments.append((nearest[0], 0.0, duration - cursor, nearest[3], nearest[4]) if include_layout else (nearest[0], 0.0, duration - cursor, nearest[3]))
     return segments
 
 
@@ -457,6 +464,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                 f"Voiceover is longer than the {maximum_duration / 60:.0f}-minute Bible video limit."
             )
         media_paths = [str(job_dir / str(name)) for name in inputs]
+        capcut_storyboard = bool(options.get("capcut_storyboard", False))
         video_durations = {
             path: probe_media_duration(path)
             for path in media_paths
@@ -488,7 +496,8 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                 raise RuntimeError(f"The narration cue file could not be read: {exc}") from exc
             image_paths = [path for path in media_paths if Path(path).suffix.lower() in IMAGE_EXTS]
             if image_paths:
-                generated_plan = build_visual_plan(
+                planner = build_capcut_visual_plan if capcut_storyboard else build_visual_plan
+                generated_plan = planner(
                     image_paths,
                     cues,
                     duration_seconds=voiceover_duration,
@@ -505,6 +514,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             segments = load_visual_plan(
                 job_dir, visual_plan_name, media_paths, voiceover_duration,
                 timeline_offset=timeline_offset,
+                include_layout=capcut_storyboard,
             )
         if not segments:
             if any(Path(path).suffix.lower() in IMAGE_EXTS for path in media_paths):
@@ -529,7 +539,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                     progressed = True
                 if not progressed:
                     raise RuntimeError("Bible visuals have no usable duration.")
-        if all(Path(path).suffix.lower() in IMAGE_EXTS for path in media_paths):
+        if all(Path(path).suffix.lower() in IMAGE_EXTS for path in media_paths) and not capcut_storyboard:
             segments = retime_still_segments(segments, voiceover_duration)
         render_bible_video_chunked(
             segments, str(output), str(voiceover_path), str(background_music_path),
@@ -545,6 +555,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             progress_callback=report_progress,
             voiceover_start_seconds=voiceover_start,
             music_trim_start_seconds=music_trim_start,
+            capcut_layouts=capcut_storyboard,
         )
         return output
 

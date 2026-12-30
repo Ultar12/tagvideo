@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -131,6 +132,108 @@ def _slot_queries(
         )
         result.append((start, end, query[:1000]))
     return result
+
+
+def _capcut_story_beats(cues: Iterable[Any], duration: float) -> list[dict[str, Any]]:
+    """Group short transcript cues into narration-sized editorial beats."""
+    normalised = _normalise_cues(cues, duration)
+    if not normalised:
+        return []
+    groups: list[dict[str, Any]] = []
+    active: list[dict[str, Any]] = []
+
+    def flush() -> None:
+        if not active:
+            return
+        groups.append({
+            "start": active[0]["start"],
+            "end": active[-1]["end"],
+            "text": " ".join(cue["text"] for cue in active).strip(),
+        })
+        active.clear()
+
+    for cue in normalised:
+        active.append(cue)
+        span = active[-1]["end"] - active[0]["start"]
+        sentence_end = bool(re.search(r"[.!?][\"’']?$", cue["text"].strip()))
+        if span >= 7.0 and (sentence_end or span >= 12.0):
+            flush()
+    flush()
+    if len(groups) > 1 and groups[-1]["end"] - groups[-1]["start"] < 3.5:
+        groups[-2]["end"] = groups[-1]["end"]
+        groups[-2]["text"] = f"{groups[-2]['text']} {groups[-1]['text']}".strip()
+        groups.pop()
+    return groups
+
+
+def _capcut_section_type(text: str, index: int) -> str:
+    """Classify a beat by its rhetorical job, not by arbitrary rotation."""
+    value = str(text or "").strip().lower()
+    if index == 0:
+        return "hook"
+    if re.search(r"\b(?:\d?\s?[a-z][a-z]+\s+\d{1,3}:\d{1,3}|chapter\s+\d+|verse\s+\d+)\b", value):
+        return "scripture"
+    if re.search(r"\b(?:but|however|whereas|unlike|instead|on the other hand)\b", value):
+        return "contrast"
+    if re.search(r"\b(?:today|therefore|remember|we can|let us|lesson|apply|in our lives)\b", value):
+        return "reflection"
+    return "explanation"
+
+
+def build_capcut_visual_plan(
+    image_paths: Iterable[str],
+    cues: Iterable[Any],
+    *,
+    duration_seconds: float,
+    seed: int | None = None,
+    require_semantic_match: bool = False,
+    gemma_cache_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Build a CapCut-only, narration-led storyboard with varied compositions.
+
+    Unlike the Bible visual plan, this groups word-level captions into editorial
+    beats, preserves semantic image matching, and assigns a layout from each
+    beat's rhetorical role. Layouts are never selected from an unbounded set.
+    """
+    duration = max(0.1, _safe_float(duration_seconds, 0.1))
+    beats = _capcut_story_beats(cues, duration)
+    if not beats:
+        raise RuntimeError("CapCut storyboard generation requires readable narration cues.")
+    plan = build_visual_plan(
+        image_paths,
+        beats,
+        duration_seconds=duration,
+        seed=seed,
+        require_semantic_match=require_semantic_match,
+        gemma_cache_path=gemma_cache_path,
+    )
+    layouts = {
+        "hook": "inset_blur",
+        "scripture": "split_detail",
+        "contrast": "split_detail",
+        "reflection": "inset_blur",
+        "explanation": "full_bleed",
+    }
+    previous_layout = None
+    for entry in plan:
+        midpoint = (float(entry["start"]) + float(entry["end"])) / 2
+        beat_index = min(
+            range(len(beats)),
+            key=lambda position: 0.0 if beats[position]["start"] <= midpoint <= beats[position]["end"]
+            else min(abs(midpoint - beats[position]["start"]), abs(midpoint - beats[position]["end"])),
+        )
+        beat = beats[beat_index]
+        section_type = _capcut_section_type(beat["text"], beat_index)
+        layout = layouts[section_type]
+        if layout == previous_layout:
+            # Prefer a different composition when adjacent beats have the same
+            # role, while retaining the role's primary treatment otherwise.
+            layout = "full_bleed" if layout == "inset_blur" else "inset_blur"
+        entry["section_type"] = section_type
+        entry["layout"] = layout
+        entry["beat_text"] = beat["text"][:280]
+        previous_layout = layout
+    return plan
 
 
 def _minimum_cost_assignment(cost: np.ndarray) -> list[int]:
