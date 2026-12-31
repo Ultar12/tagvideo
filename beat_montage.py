@@ -6,6 +6,7 @@ import math
 import logging
 import random
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -397,7 +398,8 @@ def _render_beat_segment(
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
             f"scale=w='trunc({width}*({zoom})/2)*2':h='trunc({height}*({zoom})/2)*2':eval=frame,"
             f"crop=w={width}:h={height}:x='{shake_x}':y='{shake_y}',"
-            f"{tint}{dip},setsar=1,fps={fps},settb=AVTB,format=yuv420p"
+            f"{tint}{dip}"
+            f"{',' if (tint or dip) else ''}setsar=1,fps={fps},settb=AVTB,format=yuv420p"
         )
         input_args = ["-stream_loop", "-1"] if source_duration < needed_source else ["-ss", f"{start:.4f}"]
         command = [
@@ -634,12 +636,10 @@ def _build_highlight_montage(
     """Select motion highlights from videos and place them on music cuts."""
     video_files = [media for media in media_files if Path(media).suffix.lower() not in IMAGE_EXTS]
     highlight_offsets = {media: _find_highlight_offsets(media) for media in video_files}
-    # Motif detection can be too sparse for a multi-video highlight edit.
+    # Motif/bass cuts can be too sparse (or empty) for a highlight edit.
+    # Fall back to the full Librosa grid so cuts actually land on beats.
     if len(beats) < 2:
-        beats = detect_bass_beats(master_audio)
-        _grid = analyze_beat_grid(master_audio)
-        if _grid.get("beats"):
-            beats = snap_cuts_to_grid(beats, _grid["beats"])
+        beats = _resolve_beat_cuts(master_audio)
     cut_points = sorted({0.0, *(beat for beat in beats if 0.15 < beat < target_duration - 0.15), target_duration})
     intervals = [(start, end) for start, end in zip(cut_points, cut_points[1:]) if end - start > 0.12]
     if not intervals:
@@ -660,7 +660,7 @@ def _build_highlight_montage(
     segment_paths: list[str] = []
     segment_durations: list[float] = []
     for index, (media, base_duration, offset) in enumerate(plan):
-        overlap = min(0.18, base_duration * 0.22) if index else 0.0
+        overlap = 0.0
         segment_duration = base_duration + overlap
         segment = str(work / f"highlight_{index:04d}.mp4")
         is_image = Path(media).suffix.lower() in IMAGE_EXTS
@@ -680,19 +680,19 @@ def _build_highlight_montage(
     for index, path in enumerate(segment_paths):
         inputs.extend(["-i", path])
         filters.append(f"[{index}:v]settb=AVTB,setpts=PTS-STARTPTS,fps={fps},format=yuv420p[v{index}]")
-    current, running_duration = "v0", segment_durations[0]
-    transition_cycle = ["zoomin", "smoothleft", "smoothright", "slideleft", "slideright"]
-    for index in range(1, len(segment_paths)):
-        duration = min(0.18, segment_durations[index] * 0.22, running_duration * 0.22)
-        label = f"xf{index}"
-        transition = transition_cycle[(index - 1) % len(transition_cycle)]
-        filters.append(f"[{current}][v{index}]xfade=transition={transition}:duration={duration:.3f}:offset={max(0.0, running_duration - duration):.3f}[{label}]")
-        current = label
-        running_duration = running_duration - duration + segment_durations[index]
+    # Hard cuts on every beat (concat, no xfade smoothing that hid cuts).
+    if len(segment_paths) == 1:
+        filters.append("[v0]null[vout]")
+    else:
+        filters.append(
+            "".join(f"[v{index}]" for index in range(len(segment_paths)))
+            + f"concat=n={len(segment_paths)}:v=1:a=0[vout]"
+        )
+    running_duration = sum(segment_durations)
 
     silent = work / "highlight_silent.mp4"
     _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *inputs,
-          "-filter_complex", ";".join(filters), "-map", f"[{current}]", "-an",
+          "-filter_complex", ";".join(filters), "-map", "[vout]", "-an",
           "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
           "-movflags", "+faststart", str(silent)], timeout=1800)
     final = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
@@ -716,7 +716,7 @@ def _build_montage_cut_boundaries(
     frame_count = max(1, round(total_duration * fps))
     boundaries = {0, frame_count}
     for beat in beats:
-        if 0 < beat < total_duration - 0.5:
+        if 0 < beat < total_duration - 0.25:
             frame = round(beat * fps)
             if 0 < frame < frame_count:
                 boundaries.add(frame)
@@ -735,6 +735,47 @@ def _build_montage_cut_boundaries(
         boundaries.add(left + (right - left) // 2)
 
     return [frame / fps for frame in sorted(boundaries)]
+
+
+def _resolve_beat_cuts(master_audio: str) -> list[float]:
+    """Beat cuts for /video, in priority order:
+
+    The densest sensible source wins, snapped to the Librosa grid when
+    available. Measured on a 120 BPM loop: percussive = 40 cuts (~0.5s),
+    Librosa grid on the slowed master = 8, bass = 7-8 (2-3s apart).
+    The old bass-only 2-3s cuts + xfade smoothing made /video show no
+    visible beat cuts at all. Percussive hits are dense and reliable
+    even on the 0.88x slowed master; the grid only aligns them.
+    """
+    grid = analyze_beat_grid(master_audio)
+    grid_beats = grid.get("beats") or []
+    candidates: list[list[float]] = []
+    try:
+        candidates.append(detect_percussive_beats(master_audio))
+    except Exception:
+        pass
+    try:
+        candidates.append(detect_bass_beats(master_audio))
+    except Exception:
+        pass
+    if grid_beats:
+        candidates.append(list(grid_beats))
+    candidates = [c for c in candidates if c]
+    if not candidates:
+        return []
+    # Densest source wins (most cuts), but ignore absurd density that
+    # would shred the video into sub-0.15s pieces.
+    def _usable(cuts: list[float]) -> bool:
+        if len(cuts) < 2:
+            return False
+        gaps = [b - a for a, b in zip(cuts, cuts[1:]) if b > a]
+        return bool(gaps) and (sum(gaps) / len(gaps)) >= 0.15
+    usable = [c for c in candidates if _usable(c)]
+    pool = usable or candidates
+    best = max(pool, key=len)
+    if grid_beats and best is not grid_beats:
+        return snap_cuts_to_grid(best, grid_beats)
+    return list(best)
 
 
 def build_beat_montage(
@@ -766,10 +807,7 @@ def build_beat_montage(
         beats = motif["cut_times"]
     elif cut_mode == "bass":
         motif = None
-        beats = detect_bass_beats(master_audio)
-        _grid = analyze_beat_grid(master_audio)
-        if _grid.get("beats"):
-            beats = snap_cuts_to_grid(beats, _grid["beats"])
+        beats = _resolve_beat_cuts(master_audio)
     else:
         raise ValueError("cut_mode must be 'bass' or 'motif'.")
     # Keep beat-derived cuts, but never let a sparse beat detector collapse a
@@ -796,7 +834,9 @@ def build_beat_montage(
         base_duration = end - start
         media = media_files[index % len(media_files)]
         is_image = Path(media).suffix.lower() in IMAGE_EXTS
-        overlap = 0.28 if index < len(intervals) - 1 else 0.0
+        # Hard beat cuts: no overlap. The 0.28s overlap + xfade below was
+        # smoothing every cut into a soft blend, hiding the beat edits.
+        overlap = 0.0
         render_duration = base_duration + overlap
         effect = effect_cycle[effect_index % len(effect_cycle)]
         effect_index += 1
@@ -813,7 +853,7 @@ def build_beat_montage(
         segment_durations.append(render_duration)
 
     silent_path = work / "video_silent.mp4"
-    if clean_cuts:
+    if clean_cuts or len(segment_paths) > 32:
         concat_list = work / "clean_segments.txt"
         with concat_list.open("w", encoding="utf-8") as list_file:
             for path in segment_paths:
@@ -824,51 +864,29 @@ def build_beat_montage(
             "-f", "concat", "-safe", "0", "-i", str(concat_list),
             "-c", "copy", "-movflags", "+faststart", str(silent_path),
         ], timeout=1800)
-    elif len(segment_paths) <= 32:
-        # Overlap each rendered shot with the next one using FFmpeg xfade.
-        # This is the important difference from the old concat-only path:
-        # transitions blend real frames instead of fading independent clips to
-        # black and then cutting.
+    elif len(segment_paths) == 1:
+        shutil.copyfile(segment_paths[0], silent_path)
+    else:
+        # Hard cuts on every beat: concat with NO xfade. The previous
+        # xfade chain (zoomin/smoothleft/...) blended each cut over
+        # ~0.2s, so the beat edits were invisible in the output.
         inputs: list[str] = []
         filters: list[str] = []
         for index, path in enumerate(segment_paths):
             inputs.extend(["-i", path])
-            # xfade requires every input to have the same constant frame rate.
-            # Some image-derived MP4s can probe as 1/0 despite being encoded
-            # with a nominal output rate, so normalize the rate in the graph.
             filters.append(
                 f"[{index}:v]settb=AVTB,setpts=PTS-STARTPTS,fps={fps},format=yuv420p[v{index}]"
             )
-        current = "v0"
-        running_duration = segment_durations[0]
-        for index in range(1, len(segment_paths)):
-            transition = transition_cycle[(index - 1) % len(transition_cycle)]
-            duration = min(0.20, segment_durations[index] * 0.30, running_duration * 0.30)
-            offset = max(0.0, running_duration - duration)
-            output_label = f"xf{index}"
-            filters.append(
-                f"[{current}][v{index}]xfade=transition={transition}:duration={duration:.3f}:offset={offset:.3f}[{output_label}]"
-            )
-            current = output_label
-            running_duration = offset + segment_durations[index]
+        filters.append(
+            "".join(f"[v{index}]" for index in range(len(segment_paths)))
+            + f"concat=n={len(segment_paths)}:v=1:a=0[vout]"
+        )
         _run([
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             *inputs, "-filter_complex", ";".join(filters),
-            "-map", f"[{current}]", "-an", "-c:v", "libx264", "-preset", "fast",
+            "-map", "[vout]", "-an", "-c:v", "libx264", "-preset", "fast",
             "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             str(silent_path),
-        ], timeout=1800)
-    else:
-        # Keep the resource-safe concat fallback for unusually large jobs.
-        concat_list = work / "segments.txt"
-        with concat_list.open("w", encoding="utf-8") as list_file:
-            for path in segment_paths:
-                escaped_path = str(Path(path).resolve()).replace("'", "'\\''")
-                list_file.write(f"file '{escaped_path}'\n")
-        _run([
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-            "-f", "concat", "-safe", "0", "-i", str(concat_list),
-            "-c", "copy", "-movflags", "+faststart", str(silent_path),
         ], timeout=1800)
     silent_video = str(silent_path)
     final_command = [
@@ -932,12 +950,7 @@ def build_mixed_media_montage(
         beats = motif["cut_times"]
     elif cut_mode == "bass":
         motif = None
-        # Use the same music-studied 2–3 second cut spacing as every other
-        # bass-synced montage route.
-        beats = detect_bass_beats(master_audio)
-        _grid = analyze_beat_grid(master_audio)
-        if _grid.get("beats"):
-            beats = snap_cuts_to_grid(beats, _grid["beats"])
+        beats = _resolve_beat_cuts(master_audio)
     else:
         raise ValueError("cut_mode must be 'bass' or 'motif'.")
 
