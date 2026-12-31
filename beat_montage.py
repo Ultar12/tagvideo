@@ -11,6 +11,14 @@ from pathlib import Path
 
 import numpy as np
 
+try:
+    from librosa_grid import analyze_beat_grid, snap_cuts_to_grid
+except Exception:  # Librosa optional; custom detectors still run
+    def analyze_beat_grid(audio_path, *, sr=22050):
+        return {"bpm": 0.0, "beats": [], "downbeats": []}
+    def snap_cuts_to_grid(cut_times, grid_beats, *, max_shift_sec=0.09):
+        return list(cut_times)
+
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_BEATS = 80
 EFFECT_COOLDOWN_SECONDS = 3.0
@@ -497,6 +505,9 @@ def build_single_video_beat_edit(
     # Analyze the repeating kick/snare pulse, not only the strongest bass hits.
     # The reference jump-cut edit lands cuts about every half second.
     beats = detect_percussive_beats(str(timeline_audio))
+    _grid = analyze_beat_grid(str(timeline_audio))
+    if _grid.get("beats"):
+        beats = snap_cuts_to_grid(beats, _grid["beats"])
 
     total_frames = max(1, round(total_duration * fps))
     beat_frames = sorted({
@@ -626,6 +637,9 @@ def _build_highlight_montage(
     # Motif detection can be too sparse for a multi-video highlight edit.
     if len(beats) < 2:
         beats = detect_bass_beats(master_audio)
+        _grid = analyze_beat_grid(master_audio)
+        if _grid.get("beats"):
+            beats = snap_cuts_to_grid(beats, _grid["beats"])
     cut_points = sorted({0.0, *(beat for beat in beats if 0.15 < beat < target_duration - 0.15), target_duration})
     intervals = [(start, end) for start, end in zip(cut_points, cut_points[1:]) if end - start > 0.12]
     if not intervals:
@@ -753,6 +767,9 @@ def build_beat_montage(
     elif cut_mode == "bass":
         motif = None
         beats = detect_bass_beats(master_audio)
+        _grid = analyze_beat_grid(master_audio)
+        if _grid.get("beats"):
+            beats = snap_cuts_to_grid(beats, _grid["beats"])
     else:
         raise ValueError("cut_mode must be 'bass' or 'motif'.")
     # Keep beat-derived cuts, but never let a sparse beat detector collapse a
@@ -918,6 +935,9 @@ def build_mixed_media_montage(
         # Use the same music-studied 2–3 second cut spacing as every other
         # bass-synced montage route.
         beats = detect_bass_beats(master_audio)
+        _grid = analyze_beat_grid(master_audio)
+        if _grid.get("beats"):
+            beats = snap_cuts_to_grid(beats, _grid["beats"])
     else:
         raise ValueError("cut_mode must be 'bass' or 'motif'.")
 

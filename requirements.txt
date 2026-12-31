@@ -14,3 +14,7 @@ numpy
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.8.0+cpu
 sentence-transformers>=3.0,<6
+
+# Music beat study (free): Librosa beat grid used to snap detected
+# bass/percussive cuts onto the musical beat in beat_montage.py.
+librosa>=0.10
