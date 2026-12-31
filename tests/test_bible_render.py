@@ -14,7 +14,14 @@ from photo_video import (
     build_bible_photo_video_ffmpeg_command,
     build_bible_video_montage_ffmpeg_command,
 )
-from remote_worker import load_visual_plan, render_job, retime_still_segments
+from remote_worker import (
+    load_visual_plan,
+    merge_ai_scene_directions,
+    render_job,
+    retime_still_segments,
+    validate_ai_scene_directions,
+)
+from photo_video import render_bible_video_chunked
 from visual_matcher import (
     _capcut_story_beats,
     _slot_queries,
@@ -26,6 +33,94 @@ from visual_matcher import (
 
 
 class BibleRenderCommandTests(unittest.TestCase):
+    @staticmethod
+    def _directions(first_end=5.0, second_start=5.0):
+        return {
+            "version": 1,
+            "story_thesis": "A faithful promise",
+            "beats": [
+                {"start": 0, "end": first_end, "layout": "inset_blur", "motion": "pan_left",
+                 "transition": "fade", "grade": "warm"},
+                {"start": second_start, "end": 10, "layout": "split_detail", "motion": "pull_out",
+                 "transition": "dissolve", "grade": "cool"},
+            ],
+        }
+
+    def test_ai_scene_direction_contract_is_strict_and_allowlisted(self):
+        directions = self._directions(first_end=7, second_start=3)
+        self.assertEqual(validate_ai_scene_directions(directions)["version"], 1)
+        invalid_payloads = []
+        bad_layout = self._directions()
+        bad_layout["beats"][0]["layout"] = "drawtext=text=unsafe"
+        invalid_payloads.append(bad_layout)
+        bad_type = self._directions()
+        bad_type["beats"][0]["motion"] = []
+        invalid_payloads.append(bad_type)
+        extra_key = self._directions()
+        extra_key["beats"][0]["prompt"] = "raw ffmpeg"
+        invalid_payloads.append(extra_key)
+        bad_time = self._directions()
+        bad_time["beats"][0]["start"] = float("nan")
+        invalid_payloads.append(bad_time)
+        wrong_version = self._directions()
+        wrong_version["version"] = True
+        invalid_payloads.append(wrong_version)
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                self.assertIsNone(validate_ai_scene_directions(payload))
+
+    def test_ai_directions_merge_by_overlap_with_scene_midpoint_tiebreak(self):
+        segments = [("first.jpg", 0.0, 5.0, False), ("second.jpg", 0.0, 5.0, False)]
+        merged = merge_ai_scene_directions(segments, self._directions(first_end=7, second_start=3))
+        self.assertEqual([entry[0] for entry in merged], ["first.jpg", "second.jpg"])
+        self.assertEqual(merged[0][4]["layout"], "inset_blur")
+        self.assertEqual(merged[1][4]["layout"], "split_detail")
+        self.assertEqual(merged[1][4]["transition"], "dissolve")
+
+    def test_still_retiming_preserves_scene_directions(self):
+        segments = merge_ai_scene_directions(
+            [("first.jpg", 0.0, 6.0, False), ("second.jpg", 0.0, 6.0, False)],
+            self._directions(first_end=6, second_start=6),
+        )
+        retimed = retime_still_segments(segments, duration=12.0, hold_seconds=6.0)
+        self.assertEqual([segment[0] for segment in retimed], ["first.jpg", "second.jpg"])
+        self.assertEqual([segment[4]["motion"] for segment in retimed], ["pan_left", "pull_out"])
+
+    def test_ai_render_options_use_fixed_layout_motion_grade_and_transition_filters(self):
+        segments = [
+            ("first.jpg", 0.0, 6.0, False,
+             {"layout": "inset_blur", "motion": "pan_left", "transition": "fade", "grade": "warm"}),
+            ("second.jpg", 0.0, 6.0, False,
+             {"layout": "split_detail", "motion": "pull_out", "transition": "dissolve", "grade": "cool"}),
+        ]
+        commands = []
+
+        class Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(command, **kwargs):
+            commands.append(command)
+            return Result()
+
+        with tempfile.TemporaryDirectory(prefix="tagvideo-ai-director-") as temp_dir:
+            with patch("photo_video.subprocess.run", side_effect=fake_run):
+                render_bible_video_chunked(
+                    segments, str(Path(temp_dir) / "out.mp4"), "voice.wav", "music.wav",
+                    duration_seconds=12, subtitle_path="captions.ass", work_dir=temp_dir,
+                    width=320, height=180, ai_director=True,
+                )
+        first_graph = commands[0][commands[0].index("-filter_complex") + 1]
+        self.assertIn("gblur", first_graph)
+        self.assertIn("colorbalance=rs=0.04", first_graph)
+        self.assertIn("x='(iw-iw/zoom)*(1-", first_graph)
+        self.assertIn("d=1:s=320x180", first_graph)
+        self.assertIn("-loop", commands[0])
+        joined_graph = commands[2][commands[2].index("-filter_complex") + 1]
+        self.assertIn("xfade=transition=dissolve", joined_graph)
+        self.assertNotIn("drawtext", "".join(commands[0]))
+
     def test_photo_segments_are_grouped_into_about_eight_second_holds(self):
         segments = [
             ("one.jpg", 0.0, 2.0, False),

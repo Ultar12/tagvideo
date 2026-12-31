@@ -292,6 +292,82 @@ def _capcut_layout_graph(
     return graph
 
 
+_AI_LAYOUTS = {"full_bleed", "inset_blur", "split_detail"}
+_AI_MOTIONS = {"push_in", "pull_out", "pan_left", "pan_right", "pan_up", "pan_down", "hold"}
+_AI_GRADES = {"natural", "warm", "cool", "muted", "high_contrast"}
+_AI_TRANSITIONS = {"fade", "fadeblack", "dissolve"}
+
+
+def _ai_director_graph(
+    layout: str,
+    motion: str,
+    grade: str,
+    width: int,
+    height: int,
+    fps: int,
+    render_frames: int,
+) -> str | None:
+    """Create a deterministic graph using only renderer-owned allowlist values."""
+    if (not isinstance(layout, str) or layout not in _AI_LAYOUTS or
+            not isinstance(motion, str) or motion not in _AI_MOTIONS or
+            not isinstance(grade, str) or grade not in _AI_GRADES):
+        return None
+    if layout == "full_bleed":
+        graph = (
+            f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={width}:{height}[base]"
+        )
+    elif layout == "inset_blur":
+        inset_width = max(2, int(width * 0.80) // 2 * 2)
+        inset_height = max(2, int(height * 0.80) // 2 * 2)
+        graph = (
+            f"[0:v]split=2[bgsrc][fgsrc];"
+            f"[bgsrc]scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={width}:{height},gblur=sigma=24:steps=2,eq=brightness=-0.08:saturation=0.82[bg];"
+            f"[fgsrc]scale={inset_width}:{inset_height}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={inset_width}:{inset_height}:(ow-iw)/2:(oh-ih)/2:color=black[fg];"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2[base]"
+        )
+    else:
+        half_width = max(2, (int(width) // 2) // 2 * 2)
+        graph = (
+            f"[0:v]split=2[wholesrc][detailsrc];"
+            f"[wholesrc]scale={half_width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={half_width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x101820[left];"
+            f"[detailsrc]scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={half_width}:{height}:(iw-ow)/2:(ih-oh)/2[right];"
+            f"[left][right]hstack=inputs=2[base]"
+        )
+
+    grade_filter = {
+        "natural": "eq=saturation=1.00:contrast=1.00",
+        "warm": "colorbalance=rs=0.04:gs=0.01:bs=-0.03",
+        "cool": "colorbalance=rs=-0.03:gs=0.01:bs=0.04",
+        "muted": "eq=saturation=0.75:contrast=0.98",
+        "high_contrast": "eq=saturation=1.08:contrast=1.15",
+    }[grade]
+    progress = f"min(on/{max(1, render_frames - 1)},1)"
+    eased = f"(({progress})*({progress})*(3-2*({progress})))"
+    zoom = "1" if motion == "hold" else (
+        f"1+0.08*{progress}" if motion == "push_in" else f"1.08-0.08*{progress}"
+    )
+    x_expression = {
+        "pan_left": f"(iw-iw/zoom)*(1-{eased})",
+        "pan_right": f"(iw-iw/zoom)*{eased}",
+    }.get(motion, "iw/2-(iw/zoom/2)")
+    y_expression = {
+        "pan_up": f"(ih-ih/zoom)*(1-{eased})",
+        "pan_down": f"(ih-ih/zoom)*{eased}",
+    }.get(motion, "ih/2-(ih/zoom/2)")
+    graph += (
+        f";[base]{grade_filter},fps={fps},zoompan=z='{zoom}':x='{x_expression}':"
+        f"y='{y_expression}':d=1:s={width}x{height}:fps={fps},setsar=1,"
+        f"settb=AVTB,setpts=PTS-STARTPTS,tpad=stop_mode=clone:"
+        f"stop_duration={BIBLE_TRANSITION_SECONDS:.3f},format=yuv420p[v]"
+    )
+    return graph
+
+
 def render_bible_video_chunked(
     segments: Sequence[tuple],
     output_path: str,
@@ -311,6 +387,7 @@ def render_bible_video_chunked(
     voiceover_start_seconds: float = 0.0,
     music_trim_start_seconds: float = 0.0,
     capcut_layouts: bool = False,
+    ai_director: bool = False,
 ) -> None:
     """Render Bible visuals in bounded-memory chunks instead of one huge xfade graph.
 
@@ -339,6 +416,10 @@ def render_bible_video_chunked(
     for index, segment in enumerate(segments):
         source, start, length, is_video = segment[:4]
         layout = str(segment[4]) if capcut_layouts and len(segment) > 4 else "full_bleed"
+        scene_direction = (
+            segment[4] if ai_director and not capcut_layouts and len(segment) > 4
+            and isinstance(segment[4], dict) else None
+        )
         clip = work / f"bible_segment_{index:04d}.mp4"
         length = max(0.05, float(length))
         render_length = length + BIBLE_TRANSITION_SECONDS
@@ -366,6 +447,31 @@ def render_bible_video_chunked(
             rendered_lengths.append(length)
             if progress_callback:
                 progress_callback(round((index + 1) / total_segments * 55), "Rendering CapCut storyboard layouts")
+            continue
+        ai_graph = None
+        if scene_direction:
+            ai_graph = _ai_director_graph(
+                scene_direction.get("layout"), scene_direction.get("motion"),
+                scene_direction.get("grade"), width, height, fps, render_frames,
+            )
+        if ai_graph:
+            command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+            if is_video:
+                command.extend(["-ss", f"{max(0.0, float(start)):.6f}", "-t", f"{render_length:.6f}"])
+            else:
+                command.extend(["-loop", "1", "-framerate", str(fps), "-t", f"{render_length:.6f}"])
+            command.extend(["-i", source, "-filter_complex", ai_graph, "-map", "[v]"])
+            if not is_video:
+                command.extend(["-frames:v", str(render_frames)])
+            command.extend([
+                "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0",
+                "-pix_fmt", "yuv420p", "-r", str(fps), str(clip),
+            ])
+            run(command)
+            rendered.append(clip)
+            rendered_lengths.append(length)
+            if progress_callback:
+                progress_callback(round((index + 1) / total_segments * 55), "Rendering AI-directed scenes")
             continue
         if is_video:
             # Give video segments the same motion tail as stills so a short
@@ -433,7 +539,7 @@ def render_bible_video_chunked(
     # The first visual must remain fully visible until its narration cue ends;
     # the transition starts immediately at that boundary instead of beginning
     # early and eating into the cue's display time.
-    current = list(zip(rendered, rendered_lengths))
+    current = [(path, length, index) for index, (path, length) in enumerate(zip(rendered, rendered_lengths))]
     completed_merges = 0
     round_index = 0
     while len(current) > 1:
@@ -442,8 +548,8 @@ def render_bible_video_chunked(
             if pair_index + 1 >= len(current):
                 next_round.append(current[pair_index])
                 continue
-            first_path, first_duration = current[pair_index]
-            second_path, second_duration = current[pair_index + 1]
+            first_path, first_duration, first_scene = current[pair_index]
+            second_path, second_duration, second_scene = current[pair_index + 1]
             # The first input is padded before xfade, so the transition can
             # use the full available visual window instead of being limited
             # to half of each clip. This gives the calm, slow Bible dissolve
@@ -453,7 +559,16 @@ def render_bible_video_chunked(
             # Every boundary uses the full calm Bible dissolve. Each source
             # has a rendered tail, so a short narration cue never shortens it.
             transition_duration = BIBLE_TRANSITION_SECONDS
-            transition = BIBLE_XFADE_TRANSITIONS[completed_merges % len(BIBLE_XFADE_TRANSITIONS)]
+            incoming_direction = (
+                segments[second_scene][4]
+                if ai_director and not capcut_layouts and len(segments[second_scene]) > 4
+                and isinstance(segments[second_scene][4], dict) else None
+            )
+            selected_transition = incoming_direction.get("transition") if incoming_direction else None
+            transition = (
+                selected_transition if isinstance(selected_transition, str) and selected_transition in _AI_TRANSITIONS else
+                BIBLE_XFADE_TRANSITIONS[completed_merges % len(BIBLE_XFADE_TRANSITIONS)]
+            )
             joined = work / f"bible_joined_r{round_index:02d}_{pair_index // 2:04d}.mp4"
             run([
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
@@ -473,7 +588,7 @@ def render_bible_video_chunked(
             # and occupies the start of the second timeline, so no narration
             # time is removed by the visual join.
             merged_duration = first_duration + second_duration
-            next_round.append((joined, merged_duration))
+            next_round.append((joined, merged_duration, first_scene))
             completed_merges += 1
             if progress_callback:
                 progress_callback(
@@ -483,7 +598,7 @@ def render_bible_video_chunked(
         current = next_round
         round_index += 1
 
-    silent, _ = current[0]
+    silent, _, _ = current[0]
     video_bitrate = "20M" if width >= 3840 or height >= 2160 else BIBLE_VIDEO_BITRATE
     video_maxrate = "24M" if width >= 3840 or height >= 2160 else BIBLE_VIDEO_MAXRATE
     video_bufsize = "48M" if width >= 3840 or height >= 2160 else BIBLE_VIDEO_BUFSIZE

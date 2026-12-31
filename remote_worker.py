@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import shlex
@@ -42,6 +43,12 @@ from video_dimensions import get_dimensions_for_aspect, probe_media_dimensions
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 BIBLE_STILL_HOLD_SECONDS = 8.0
+AI_DIRECTOR_LAYOUTS = {"full_bleed", "inset_blur", "split_detail"}
+AI_DIRECTOR_MOTIONS = {
+    "push_in", "pull_out", "pan_left", "pan_right", "pan_up", "pan_down", "hold",
+}
+AI_DIRECTOR_TRANSITIONS = {"fade", "fadeblack", "dissolve"}
+AI_DIRECTOR_GRADES = {"natural", "warm", "cool", "muted", "high_contrast"}
 HVID_AUDIO_FILTER = (
     "equalizer=f=100:t=q:w=1:g=1.5,equalizer=f=3500:t=q:w=1:g=1.2,"
     "acompressor=threshold=-20dB:ratio=2:attack=20:release=250:makeup=1dB,"
@@ -262,34 +269,118 @@ def load_visual_plan(
     return segments
 
 
+def validate_ai_scene_directions(payload: object) -> dict | None:
+    """Validate the exact, allowlisted Gemini scene-direction contract."""
+    if not isinstance(payload, dict) or set(payload) != {"version", "story_thesis", "beats"}:
+        return None
+    if type(payload.get("version")) is not int or payload["version"] != 1:
+        return None
+    if not isinstance(payload.get("story_thesis"), str) or not isinstance(payload.get("beats"), list):
+        return None
+    if not payload["beats"]:
+        return None
+    normalized = {"version": 1, "story_thesis": payload["story_thesis"], "beats": []}
+    expected_keys = {"start", "end", "layout", "motion", "transition", "grade"}
+    for beat in payload["beats"]:
+        if not isinstance(beat, dict) or set(beat) != expected_keys:
+            return None
+        start, end = beat.get("start"), beat.get("end")
+        if (isinstance(start, bool) or not isinstance(start, (int, float)) or
+                isinstance(end, bool) or not isinstance(end, (int, float))):
+            return None
+        start, end = float(start), float(end)
+        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+            return None
+        if (not isinstance(beat.get("layout"), str) or
+                not isinstance(beat.get("motion"), str) or
+                not isinstance(beat.get("transition"), str) or
+                not isinstance(beat.get("grade"), str) or
+                beat.get("layout") not in AI_DIRECTOR_LAYOUTS or
+                beat.get("motion") not in AI_DIRECTOR_MOTIONS or
+                beat.get("transition") not in AI_DIRECTOR_TRANSITIONS or
+                beat.get("grade") not in AI_DIRECTOR_GRADES):
+            return None
+        normalized["beats"].append({
+            "start": start, "end": end, "layout": beat["layout"],
+            "motion": beat["motion"], "transition": beat["transition"], "grade": beat["grade"],
+        })
+    return normalized
+
+
+def load_ai_scene_directions(job_dir: Path, filename: str | None) -> dict | None:
+    """Load optional direction JSON; malformed or out-of-contract files are ignored."""
+    if not filename:
+        return None
+    try:
+        return validate_ai_scene_directions(json.loads((job_dir / filename).read_text(encoding="utf-8")))
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return None
+
+
+def merge_ai_scene_directions(
+    segments: list[tuple], directions: dict, *, timeline_offset: float = 0.0,
+) -> list[tuple]:
+    """Attach the best time-overlapping direction to each matched visual segment."""
+    if not directions or not directions.get("beats"):
+        return segments
+    beats = [
+        {**beat, "start": max(0.0, float(beat["start"]) - timeline_offset),
+         "end": float(beat["end"]) - timeline_offset}
+        for beat in directions["beats"]
+        if float(beat["end"]) - timeline_offset > 0
+    ]
+    cursor = 0.0
+    merged = []
+    for segment in segments:
+        length = max(0.0, float(segment[2]))
+        scene_start, scene_end = cursor, cursor + length
+        scene_midpoint = (scene_start + scene_end) / 2
+        cursor = scene_end
+        ranked = []
+        for beat in beats:
+            overlap = max(0.0, min(scene_end, beat["end"]) - max(scene_start, beat["start"]))
+            if overlap > 0:
+                midpoint_match = beat["start"] <= scene_midpoint < beat["end"]
+                beat_midpoint_distance = abs((beat["start"] + beat["end"]) / 2 - scene_midpoint)
+                ranked.append((overlap, midpoint_match, -beat_midpoint_distance, beat))
+        if ranked:
+            beat = max(ranked, key=lambda item: item[:3])[3]
+            scene = {key: beat[key] for key in ("layout", "motion", "transition", "grade")}
+            merged.append((*segment, scene))
+        else:
+            merged.append(segment)
+    return merged
+
+
 def retime_still_segments(
-    segments: list[tuple[str, float, float, bool]],
+    segments: list[tuple],
     duration: float,
     hold_seconds: float = BIBLE_STILL_HOLD_SECONDS,
-) -> list[tuple[str, float, float, bool]]:
+) -> list[tuple]:
     """Spread photo changes over roughly eight-second, narration-guided slots."""
     if not segments or duration <= 0 or hold_seconds <= 0:
         return segments
-    if any(is_video for _, _, _, is_video in segments):
+    if any(segment[3] for segment in segments):
         return segments
 
     slot_count = max(1, round(float(duration) / float(hold_seconds)))
-    timeline: list[tuple[str, float, float]] = []
+    timeline: list[tuple] = []
     cursor = 0.0
-    for path, _, length, _ in segments:
+    for segment in segments:
+        path, _, length = segment[:3]
         end = cursor + max(0.0, float(length))
-        timeline.append((path, cursor, end))
+        timeline.append((path, cursor, end, *segment[3:]))
         cursor = end
 
-    retimed: list[tuple[str, float, float, bool]] = []
+    retimed: list[tuple] = []
     for index in range(slot_count):
         slot_start = float(duration) * index / slot_count
         slot_end = float(duration) * (index + 1) / slot_count
-        path, _, _ = max(
+        chosen = max(
             timeline,
             key=lambda item: max(0.0, min(slot_end, item[2]) - max(slot_start, item[1])),
         )
-        retimed.append((path, 0.0, slot_end - slot_start, False))
+        retimed.append((chosen[0], 0.0, slot_end - slot_start, False, *chosen[4:]))
     return retimed
 
 
@@ -470,7 +561,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             for path in media_paths
             if Path(path).suffix.lower() not in IMAGE_EXTS - {".bmp"}
         }
-        segments: list[tuple[str, float, float, bool]] = []
+        segments: list[tuple] = []
         visual_plan_name = files.get("visual_plan")
         visual_cues_name = files.get("visual_cues")
         generated_plan_on_trimmed_timeline = False
@@ -516,6 +607,14 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                 timeline_offset=timeline_offset,
                 include_layout=capcut_storyboard,
             )
+        ai_directions_applied = False
+        if (options.get("ai_director") is True and not capcut_storyboard and visual_plan_name and segments):
+            scene_directions = load_ai_scene_directions(job_dir, files.get("creative_directions"))
+            if scene_directions:
+                segments = merge_ai_scene_directions(
+                    segments, scene_directions, timeline_offset=timeline_offset,
+                )
+                ai_directions_applied = any(len(segment) > 4 for segment in segments)
         if not segments:
             if any(Path(path).suffix.lower() in IMAGE_EXTS for path in media_paths):
                 raise RuntimeError(
@@ -556,6 +655,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             voiceover_start_seconds=voiceover_start,
             music_trim_start_seconds=music_trim_start,
             capcut_layouts=capcut_storyboard,
+            ai_director=ai_directions_applied,
         )
         return output
 
