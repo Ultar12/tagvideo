@@ -470,28 +470,25 @@ def build_single_video_beat_edit(
     height: int = 1920,
     fps: int = 30,
 ) -> dict:
-    """Cut one video on every beat and join the pieces back in order.
+    """Cut one video on the music's pattern and join the pieces in order.
 
-    The video is sliced at each beat time and the slices are joined back
-    sequentially, so the output plays the source forward but visibly
-    JUMPS at every beat - the classic beat-cut edit:
+    The music is studied first (repeating phrase / bar downbeats on the
+    Librosa grid - see _resolve_pattern_cuts); cuts land only on those
+    organized beats, not on every percussive hit. The video is sliced at
+    each chosen beat, a small forward jump is skipped at every boundary
+    so the cut is visible, and the slices are joined back in order.
 
-    - Source longer than the music timeline: the excess is spread evenly
-      as a forward skip at every beat boundary (capped per cut so no
-      single jump eats the whole clip), so each cut visibly advances.
-    - Source no longer than the timeline: at every beat, skip forward by
-      one beat interval (remove that chunk) and wrap to the start when
-      the end is reached, so cuts stay visible on every beat.
-
-    No highlight hunting, no zoom/pan/flash, no transitions - just
-    slice, jump, join, in order. Music (looped/trimmed to the video
-    length) plays continuously underneath.
+    The source cursor moves STRICTLY forward and never wraps: the
+    output timeline is shortened by the total skipped amount, so the
+    edit ends exactly when the source ends - the video can never repeat
+    itself while the music is still playing. Music (looped when asked)
+    is trimmed to that same timeline and stays beat-synced throughout.
     """
     if not 1 <= fps <= 60:
         raise ValueError("Output frame rate must be between 1 and 60 FPS.")
     if width < 2 or height < 2:
         raise ValueError("Output dimensions must be at least 2 pixels.")
-    total_duration = _get_duration(video_path)
+    source_duration = _get_duration(video_path)
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
 
@@ -504,59 +501,68 @@ def build_single_video_beat_edit(
             "-i", audio_path, "-vn", "-af", "aresample=48000",
             "-c:a", "aac", "-b:a", "256k", "-ar", "48000", str(prepared_audio),
         ], timeout=900)
+    prepared_duration = _get_duration(str(prepared_audio))
 
-    timeline_audio = work / "timeline_audio.m4a"
-    fit_audio_command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
-    if loop_audio:
-        fit_audio_command.extend(["-stream_loop", "-1"])
-    fit_audio_command.extend([
-        "-i", str(prepared_audio), "-vn", "-af", "aresample=48000,apad",
-        "-t", f"{total_duration:.6f}", "-c:a", "aac", "-b:a", "256k",
-        "-ar", "48000", str(timeline_audio),
-    ])
-    _run(fit_audio_command, timeout=900)
-    # Beats of the music actually heard in the output: densest detector
-    # (percussive, ~every 0.5s at 120 BPM) snapped to the Librosa grid.
-    beats = _resolve_beat_cuts(str(timeline_audio))
+    # Study the music's pattern (phrase repeats / bar downbeats), not
+    # every percussive hit. Cuts are in prepared-audio time.
+    beats, pattern_info = _resolve_pattern_cuts(str(prepared_audio))
+    if loop_audio and prepared_duration > 0:
+        # The track loops under a longer video: the same pattern repeats
+        # every loop, so extend the chosen cuts by whole loop lengths.
+        loop_start = 0.0
+        extended: list[float] = []
+        while loop_start < source_duration:
+            extended.extend(beat + loop_start for beat in beats)
+            loop_start += prepared_duration
+        beats = sorted(set(round(beat, 3) for beat in extended))
+    elif prepared_duration > 0:
+        beats = [beat for beat in beats if beat < prepared_duration]
 
-    total_frames = max(1, round(total_duration * fps))
+    source_total_frames = max(1, round(source_duration * fps))
+    # Forward jump at every cut, so each cut visibly advances. The jump
+    # is a fraction of the average pattern interval (capped), and the
+    # total skipped amount is capped so the output keeps most of the
+    # source. The timeline is shortened by exactly the total skip -
+    # segments still land on the music beats, and the source cursor
+    # ends at the source end instead of wrapping/repeating.
+    provisional_cuts = [beat for beat in beats if 0.5 <= beat < source_duration - 0.25]
+    n_boundaries = len(provisional_cuts)
+    if n_boundaries:
+        avg_interval = source_duration / (n_boundaries + 1)
+        desired_skip = min(avg_interval * 0.5, 0.5)
+        max_total_skip = 0.34 * source_duration
+        skip_per_boundary = min(desired_skip, max_total_skip / n_boundaries)
+    else:
+        skip_per_boundary = 0.0
+    skip_frames = max(0, round(skip_per_boundary * fps))
+    timeline_frames = max(1, source_total_frames - skip_frames * n_boundaries)
+    timeline_duration = timeline_frames / fps
+
     beat_frames = sorted({
         round(beat * fps)
         for beat in beats
-        if 0.5 <= beat < total_duration - 0.25
-        and 0 < round(beat * fps) < total_frames
+        if 0.5 <= beat < timeline_duration - 0.25
+        and 0 < round(beat * fps) < timeline_frames
     })
-    boundaries = [0, *beat_frames, total_frames]
+    boundaries = [0, *beat_frames, timeline_frames]
     segments: list[Path] = []
     intervals = [(start, end) for start, end in zip(boundaries, boundaries[1:]) if end > start]
-    source_duration = _get_duration(video_path)
-    # How far to jump forward at every beat boundary. This is what makes
-    # the cut VISIBLE: the old cap of 0.12s was imperceptible.
-    n_boundaries = max(1, len(intervals) - 1)
-    excess = source_duration - total_duration
-    if excess > 0:
-        # Spread the excess evenly, but never skip more than one beat
-        # interval per cut (keeps every jump similar and in-order).
-        avg_interval = total_duration / max(1, len(intervals))
-        skip_per_boundary = min(excess / n_boundaries, avg_interval)
-    else:
-        # Video fits the timeline exactly: remove one beat-length chunk
-        # at every cut and wrap around, so every beat still jumps.
-        skip_per_boundary = total_duration / max(1, len(intervals))
-    skip_frames = max(0, round(skip_per_boundary * fps))
-    source_total_frames = max(1, round(source_duration * fps))
+    # Strictly monotonic source cursor: starts only ever move forward,
+    # each slice is clamped to the frames actually left in the source,
+    # and rendering stops at the source end. No modulo, no wrap, no
+    # repeats - the last slice ends at (or just before) the final frame.
     source_cursor_frame = 0
-    for index, (start_frame, end_frame) in enumerate(zip(boundaries, boundaries[1:])):
+    rendered_frames = 0
+    for index, (start_frame, end_frame) in enumerate(intervals):
         frame_count = end_frame - start_frame
-        if frame_count <= 0:
+        if frame_count <= 0 or source_cursor_frame >= source_total_frames:
             continue
+        frame_count = min(frame_count, source_total_frames - source_cursor_frame)
         segment_path = work / f"source_segment_{index:04d}.mp4"
-        # Wrap into the source so a slice never runs past the end.
-        source_start_frame = source_cursor_frame % source_total_frames
         _render_original_video_segment(
             video_path,
             str(segment_path),
-            source_start_frame,
+            source_cursor_frame,
             frame_count,
             width,
             height,
@@ -564,11 +570,26 @@ def build_single_video_beat_edit(
             motion_blur=False,
         )
         segments.append(segment_path)
-        source_cursor_frame = (source_start_frame + frame_count) % source_total_frames
+        rendered_frames += frame_count
+        source_cursor_frame += frame_count
         if index < len(intervals) - 1:
-            source_cursor_frame = (source_cursor_frame + skip_frames) % source_total_frames
+            source_cursor_frame = min(source_total_frames, source_cursor_frame + skip_frames)
     if not segments:
         raise RuntimeError("Could not render any source-video segments.")
+    # Music timeline matches the frames actually rendered (after any
+    # clamping at the source end), so audio and video end together.
+    timeline_duration = rendered_frames / fps
+
+    timeline_audio = work / "timeline_audio.m4a"
+    fit_audio_command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    if loop_audio:
+        fit_audio_command.extend(["-stream_loop", "-1"])
+    fit_audio_command.extend([
+        "-i", str(prepared_audio), "-vn", "-af", "aresample=48000,apad",
+        "-t", f"{timeline_duration:.6f}", "-c:a", "aac", "-b:a", "256k",
+        "-ar", "48000", str(timeline_audio),
+    ])
+    _run(fit_audio_command, timeout=900)
 
     silent_video = work / "video_hard_cuts.mp4"
     concat_list = work / "source_segments.txt"
@@ -587,18 +608,22 @@ def build_single_video_beat_edit(
         output_command.extend(["-stream_loop", "-1"])
     output_command.extend([
         "-i", str(timeline_audio), "-map", "0:v:0", "-map", "1:a:0",
-        "-t", f"{total_duration:.6f}", "-c:v", "copy", "-c:a", "copy",
+        "-t", f"{timeline_duration:.6f}", "-c:v", "copy", "-c:a", "copy",
         "-movflags", "+faststart", output_video,
     ])
     _run(output_command, timeout=900)
     return {
         "output": output_video,
-        "duration_sec": round(total_duration, 2),
+        "duration_sec": round(timeline_duration, 2),
         "beat_cuts": len(beat_frames),
-        "beats": beats,
+        "beats": [round(frame / fps, 3) for frame in beat_frames],
         "selected_highlights": 0,
-        "cut_mode": "sequential_beat_slice",
-        "transition": "video sliced on every beat and joined back in order with a forward jump at each cut",
+        "cut_mode": "pattern_sequential_slice",
+        "pattern_mode": pattern_info.get("pattern_mode"),
+        "bpm": pattern_info.get("bpm"),
+        "detected_loop_sec": pattern_info.get("loop_sec"),
+        "pattern_confidence": pattern_info.get("pattern_confidence"),
+        "transition": "video sliced on organized music-pattern beats and joined back in order with a forward jump at each cut; source never repeats",
         "skip_per_cut_sec": round(skip_per_boundary, 3),
     }
 
@@ -752,44 +777,153 @@ def _build_montage_cut_boundaries(
 
 
 def _resolve_beat_cuts(master_audio: str) -> list[float]:
-    """Beat cuts for /video, in priority order:
+    """Organized, pattern-aware beat cuts for /video.
 
-    The densest sensible source wins, snapped to the Librosa grid when
-    available. Measured on a 120 BPM loop: percussive = 40 cuts (~0.5s),
-    Librosa grid on the slowed master = 8, bass = 7-8 (2-3s apart).
-    The old bass-only 2-3s cuts + xfade smoothing made /video show no
-    visible beat cuts at all. Percussive hits are dense and reliable
-    even on the 0.88x slowed master; the grid only aligns them.
+    The song is studied first; cuts are NOT taken from every percussive
+    hit (that felt random and shredded the edit):
+
+    1. Repeating-phrase (motif) starts, when the pattern is confident -
+       the cuts follow the part of the music that actually repeats.
+    2. Otherwise the Librosa grid: bar downbeats, with the downbeat
+       phase chosen by scoring each possible phase against the strong
+       bass hits, the motif starts and the percussion. When a repeating
+       loop length was found, cuts land every whole loop (rounded to
+       whole bars) instead of on every bar.
+    3. Strong bass hits snapped to the grid.
+    4. Last resort (no grid): percussion thinned to a regular stride
+       (~1.75s apart) so the rhythm stays even instead of random.
     """
-    grid = analyze_beat_grid(master_audio)
-    grid_beats = grid.get("beats") or []
-    candidates: list[list[float]] = []
+    cuts, _info = _resolve_pattern_cuts(master_audio)
+    return cuts
+
+
+def _resolve_pattern_cuts(master_audio: str) -> tuple[list[float], dict]:
+    """Return (organized cut times, music-pattern info)."""
+    info: dict = {
+        "pattern_mode": "none",
+        "bpm": 0.0,
+        "loop_sec": None,
+        "pattern_confidence": 0.0,
+        "bars_per_loop": None,
+    }
     try:
-        candidates.append(detect_percussive_beats(master_audio))
+        grid = analyze_beat_grid(master_audio) or {}
+    except Exception:
+        grid = {}
+    grid_beats = sorted({round(float(b), 3) for b in (grid.get("beats") or []) if float(b) >= 0})
+    bpm = float(grid.get("bpm") or 0.0)
+    info["bpm"] = round(bpm, 2)
+    beat_interval = 60.0 / bpm if bpm > 0 else 0.0
+    if not beat_interval and len(grid_beats) >= 2:
+        gaps = [b - a for a, b in zip(grid_beats, grid_beats[1:]) if b > a]
+        if gaps:
+            beat_interval = float(np.median(gaps))
+
+    percussive: list[float] = []
+    bass: list[float] = []
+    motif: dict = {"loop_sec": None, "pattern_confidence": 0.0, "cut_times": []}
+    try:
+        percussive = [float(t) for t in detect_percussive_beats(master_audio) or []]
+    except Exception:
+        percussive = []
+    try:
+        bass = [float(t) for t in detect_bass_beats(master_audio) or []]
+    except Exception:
+        bass = []
+    try:
+        motif = find_repeating_music_cuts(master_audio) or motif
     except Exception:
         pass
-    try:
-        candidates.append(detect_bass_beats(master_audio))
-    except Exception:
-        pass
+    motif_cuts = [float(t) for t in (motif.get("cut_times") or [])]
+    loop_sec = motif.get("loop_sec")
+    confidence = float(motif.get("pattern_confidence") or 0.0)
+    info["loop_sec"] = loop_sec
+    info["pattern_confidence"] = round(confidence, 3)
+
+    def _clean(cuts: list[float], *, min_gap: float = 0.4) -> list[float]:
+        out: list[float] = []
+        for cut in sorted(round(float(c), 3) for c in cuts):
+            if cut < 0.4:
+                continue
+            if out and cut - out[-1] < min_gap:
+                continue
+            out.append(cut)
+        return out
+
+    # 1. Confident repeating phrase starts win outright.
+    if len(motif_cuts) >= 2 and confidence >= 0.62:
+        chosen = snap_cuts_to_grid(motif_cuts, grid_beats) if grid_beats else motif_cuts
+        chosen = _clean(chosen)
+        if len(chosen) >= 2:
+            info["pattern_mode"] = "motif_phrase"
+            return chosen, info
+
+    # 2. Librosa grid: organized bar/phrase cuts on the best downbeat phase.
+    if len(grid_beats) >= 8 and beat_interval > 0:
+        def _near(hit: float, times: list[float], tol: float) -> bool:
+            return bool(times) and min(abs(hit - t) for t in times) <= tol
+
+        best_phase, best_score = 0, -1.0
+        for phase in range(4):
+            downbeats = grid_beats[phase::4]
+            score = 0.0
+            score += 3.0 * sum(1 for h in bass if _near(h, downbeats, 0.12))
+            score += 4.0 * sum(1 for h in motif_cuts if _near(h, downbeats, max(0.12, beat_interval * 0.4)))
+            score += 1.0 * sum(1 for h in percussive if _near(h, downbeats, 0.09))
+            if score > best_score:
+                best_phase, best_score = phase, score
+
+        bars_per_loop = 1
+        if loop_sec:
+            bars_per_loop = max(1, round(float(loop_sec) / (beat_interval * 4.0)))
+            info["bars_per_loop"] = bars_per_loop
+        step_beats = 4 * bars_per_loop
+        chosen = _clean(grid_beats[best_phase::step_beats])
+        # Too sparse for this track length: fall back one level at a time.
+        if len(chosen) < 2 and step_beats > 4:
+            chosen = _clean(grid_beats[best_phase::4])
+            bars_per_loop = 1
+        if len(chosen) < 2:
+            chosen = _clean(grid_beats[best_phase::2])
+        # Follow the active beat part only: don't cut through a silent
+        # intro/outro where no percussion or bass was detected at all.
+        active_hits = percussive or bass
+        if active_hits and len(chosen) >= 2:
+            active_start = min(active_hits) - beat_interval
+            active_end = max(active_hits) + beat_interval * 2.0
+            active = [c for c in chosen if active_start <= c <= active_end]
+            if len(active) >= 2:
+                chosen = active
+        if len(chosen) >= 2:
+            info["pattern_mode"] = "grid_phrase" if bars_per_loop > 1 else "grid_downbeats"
+            info["downbeat_phase"] = best_phase
+            return chosen, info
+
+    # 3. Strong bass hits, snapped to the grid when there is one.
+    if len(bass) >= 2:
+        chosen = snap_cuts_to_grid(bass, grid_beats) if grid_beats else list(bass)
+        chosen = _clean(chosen)
+        if len(chosen) >= 2:
+            info["pattern_mode"] = "bass_snapped"
+            return chosen, info
+
+    # 4. No grid: thin percussion to an even stride instead of every hit.
+    if len(percussive) >= 2:
+        gaps = [b - a for a, b in zip(percussive, percussive[1:]) if b > a]
+        median_gap = float(np.median(gaps)) if gaps else 0.5
+        stride = max(1, round(1.75 / median_gap)) if median_gap > 0 else 1
+        chosen = _clean(percussive[::stride])
+        if len(chosen) >= 2:
+            info["pattern_mode"] = "percussive_even_stride"
+            info["stride"] = stride
+            return chosen, info
+        info["pattern_mode"] = "percussive"
+        return _clean(percussive), info
+
     if grid_beats:
-        candidates.append(list(grid_beats))
-    candidates = [c for c in candidates if c]
-    if not candidates:
-        return []
-    # Densest source wins (most cuts), but ignore absurd density that
-    # would shred the video into sub-0.15s pieces.
-    def _usable(cuts: list[float]) -> bool:
-        if len(cuts) < 2:
-            return False
-        gaps = [b - a for a, b in zip(cuts, cuts[1:]) if b > a]
-        return bool(gaps) and (sum(gaps) / len(gaps)) >= 0.15
-    usable = [c for c in candidates if _usable(c)]
-    pool = usable or candidates
-    best = max(pool, key=len)
-    if grid_beats and best is not grid_beats:
-        return snap_cuts_to_grid(best, grid_beats)
-    return list(best)
+        info["pattern_mode"] = "grid"
+        return _clean(grid_beats), info
+    return _clean(bass), info
 
 
 def build_beat_montage(
