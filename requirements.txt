@@ -15,6 +15,8 @@ numpy
 torch==2.8.0+cpu
 sentence-transformers>=3.0,<6
 
-# Music beat study (free): Librosa beat grid used to snap detected
-# bass/percussive cuts onto the musical beat in beat_montage.py.
+# Music detection (free): Librosa for BPM/beat study + beat-grid
+# snapping in beat_montage.py; ShazamIO for song identification in
+# music_detect.py (/v1/music-detect). Runs here, not on TG_TAG (Heroku slug).
 librosa>=0.10
+shazamio>=0.8

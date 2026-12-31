@@ -5,6 +5,7 @@ Telegram token, EC2 SSH key, or EC2 IP in the bot configuration.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -145,6 +146,43 @@ def ollama_chat_proxy():
     except requests.RequestException as exc:
         return jsonify({"error": f"Could not reach Ollama on the video host: {str(exc)[:500]}"}), 502
 
+
+
+@app.post("/v1/music-detect")
+def music_detect():
+    """Run Librosa beat study + ShazamIO song ID on an uploaded audio file.
+
+    TG_TAG delegates here so its Heroku slug stays small (Librosa pulls in
+    numba/scipy/scikit-learn). Expects multipart: file=@audio.wav.
+    Returns JSON: {"analysis": {...}|null, "song": {...}|null, "error": str}
+    """
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    uploaded = request.files.get("file")
+    if uploaded is None or not uploaded.filename:
+        return jsonify({"error": "an audio file upload is required (field: file)"}), 400
+    job_id = uuid.uuid4().hex
+    directory = ROOT / f"music_{job_id}"
+    directory.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(uploaded.filename).name or "audio.wav"
+    audio_path = directory / safe_name
+    report_path = directory / "report.json"
+    try:
+        uploaded.save(audio_path)
+        command = ["python", "music_detect.py", "--input", str(audio_path), "--output", str(report_path)]
+        timeout = int(os.getenv("MUSIC_DETECT_TIMEOUT", "300"))
+        process = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        if process.returncode or not report_path.is_file():
+            detail = (process.stderr or process.stdout or "music detection failed")[-1500:]
+            return jsonify({"error": detail}), 502
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        return jsonify(report)
+    except subprocess.TimeoutExpired:
+        return jsonify({"error": "Music detection timed out on tagvideo."}), 504
+    except Exception as exc:
+        return jsonify({"error": str(exc)[-1500:]}), 502
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
 
 @app.post("/v1/jobs")
 def create_job():
