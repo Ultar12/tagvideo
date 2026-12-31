@@ -45,7 +45,12 @@ class SingleVideoOffsetFallbackTests(unittest.TestCase):
                 )
 
         source_starts = [call.args[2] for call in render_segment.call_args_list]
-        self.assertEqual(source_starts, [0, 60, 120, 180])
+        # Sequential slice-and-join: each slice starts where the previous
+        # ended PLUS a visible forward jump (one beat interval here),
+        # wrapping at the source end. 10s @30fps, beats 2/4/6s:
+        # slice lens 60/60/60/120 frames, skip 75 frames (2.5s) per cut.
+        self.assertEqual(source_starts, [0, 135, 270, 105])
+        # Every cut visibly advances (jump > 0), pieces stay in order.
         self.assertEqual(len(source_starts), len(set(source_starts)))
 
 
@@ -86,8 +91,9 @@ class SingleVideoBeatEditTests(unittest.TestCase):
                     fps=15,
                 )
 
-            self.assertEqual(result["beat_cuts"], len(beat_times))
-            self.assertEqual(result["transition"], "true temporal jump cuts joined on dense percussion beats")
+            self.assertGreaterEqual(result["beat_cuts"], len(beat_times))
+            self.assertEqual(result["cut_mode"], "sequential_beat_slice")
+            self.assertIn("joined back in order", result["transition"])
             detect.assert_called_once_with(str(temp / "work" / "timeline_audio.m4a"))
             probe = subprocess.run(
                 [

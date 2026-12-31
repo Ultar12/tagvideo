@@ -470,11 +470,22 @@ def build_single_video_beat_edit(
     height: int = 1920,
     fps: int = 30,
 ) -> dict:
-    """Build a full-length beat montage from motion-rich excerpts of one video.
+    """Cut one video on every beat and join the pieces back in order.
 
-    The source is split into real temporal excerpts at dense percussive beats
-    and joined with hard cuts. No zoom, pan, flash, or transition effects are
-    applied.
+    The video is sliced at each beat time and the slices are joined back
+    sequentially, so the output plays the source forward but visibly
+    JUMPS at every beat - the classic beat-cut edit:
+
+    - Source longer than the music timeline: the excess is spread evenly
+      as a forward skip at every beat boundary (capped per cut so no
+      single jump eats the whole clip), so each cut visibly advances.
+    - Source no longer than the timeline: at every beat, skip forward by
+      one beat interval (remove that chunk) and wrap to the start when
+      the end is reached, so cuts stay visible on every beat.
+
+    No highlight hunting, no zoom/pan/flash, no transitions - just
+    slice, jump, join, in order. Music (looped/trimmed to the video
+    length) plays continuously underneath.
     """
     if not 1 <= fps <= 60:
         raise ValueError("Output frame rate must be between 1 and 60 FPS.")
@@ -504,12 +515,9 @@ def build_single_video_beat_edit(
         "-ar", "48000", str(timeline_audio),
     ])
     _run(fit_audio_command, timeout=900)
-    # Analyze the repeating kick/snare pulse, not only the strongest bass hits.
-    # The reference jump-cut edit lands cuts about every half second.
-    beats = detect_percussive_beats(str(timeline_audio))
-    _grid = analyze_beat_grid(str(timeline_audio))
-    if _grid.get("beats"):
-        beats = snap_cuts_to_grid(beats, _grid["beats"])
+    # Beats of the music actually heard in the output: densest detector
+    # (percussive, ~every 0.5s at 120 BPM) snapped to the Librosa grid.
+    beats = _resolve_beat_cuts(str(timeline_audio))
 
     total_frames = max(1, round(total_duration * fps))
     beat_frames = sorted({
@@ -522,24 +530,29 @@ def build_single_video_beat_edit(
     segments: list[Path] = []
     intervals = [(start, end) for start, end in zip(boundaries, boundaries[1:]) if end > start]
     source_duration = _get_duration(video_path)
-    # Keep source time strictly chronological. If the source is longer than
-    # the requested output, spend the available excess as short removals at
-    # beat boundaries; never jump backward to a motion-highlight candidate.
-    available_removed_time = max(0.0, source_duration - total_duration)
-    skip_per_boundary = min(
-        0.12,
-        available_removed_time / max(1, len(intervals) - 1),
-    )
+    # How far to jump forward at every beat boundary. This is what makes
+    # the cut VISIBLE: the old cap of 0.12s was imperceptible.
+    n_boundaries = max(1, len(intervals) - 1)
+    excess = source_duration - total_duration
+    if excess > 0:
+        # Spread the excess evenly, but never skip more than one beat
+        # interval per cut (keeps every jump similar and in-order).
+        avg_interval = total_duration / max(1, len(intervals))
+        skip_per_boundary = min(excess / n_boundaries, avg_interval)
+    else:
+        # Video fits the timeline exactly: remove one beat-length chunk
+        # at every cut and wrap around, so every beat still jumps.
+        skip_per_boundary = total_duration / max(1, len(intervals))
+    skip_frames = max(0, round(skip_per_boundary * fps))
+    source_total_frames = max(1, round(source_duration * fps))
     source_cursor_frame = 0
     for index, (start_frame, end_frame) in enumerate(zip(boundaries, boundaries[1:])):
         frame_count = end_frame - start_frame
         if frame_count <= 0:
             continue
         segment_path = work / f"source_segment_{index:04d}.mp4"
-        source_start_frame = min(
-            source_cursor_frame,
-            max(0, round(source_duration * fps) - frame_count),
-        )
+        # Wrap into the source so a slice never runs past the end.
+        source_start_frame = source_cursor_frame % source_total_frames
         _render_original_video_segment(
             video_path,
             str(segment_path),
@@ -551,9 +564,9 @@ def build_single_video_beat_edit(
             motion_blur=False,
         )
         segments.append(segment_path)
-        source_cursor_frame = source_start_frame + frame_count
+        source_cursor_frame = (source_start_frame + frame_count) % source_total_frames
         if index < len(intervals) - 1:
-            source_cursor_frame += round(skip_per_boundary * fps)
+            source_cursor_frame = (source_cursor_frame + skip_frames) % source_total_frames
     if not segments:
         raise RuntimeError("Could not render any source-video segments.")
 
@@ -584,8 +597,9 @@ def build_single_video_beat_edit(
         "beat_cuts": len(beat_frames),
         "beats": beats,
         "selected_highlights": 0,
-        "cut_mode": "percussive",
-        "transition": "true temporal jump cuts joined on dense percussion beats",
+        "cut_mode": "sequential_beat_slice",
+        "transition": "video sliced on every beat and joined back in order with a forward jump at each cut",
+        "skip_per_cut_sec": round(skip_per_boundary, 3),
     }
 
 
@@ -954,11 +968,9 @@ def build_mixed_media_montage(
     else:
         raise ValueError("cut_mode must be 'bass' or 'motif'.")
 
-    if len(media_files) > 1 and any(Path(media).suffix.lower() not in IMAGE_EXTS for media in media_files):
-        return _build_highlight_montage(
-            media_files, master_audio, output_video, work, target_duration, beats,
-            width, height, fps, subtitle_path,
-        )
+    # Videos are sliced on the beats and joined back IN ORDER (sequential
+    # timeline below) - no motion-highlight jumping between excerpts.
+    # _build_highlight_montage is kept for direct callers only.
 
     timeline: list[tuple[str, float]] = []
     remaining = target_duration
