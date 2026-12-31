@@ -470,13 +470,13 @@ def build_single_video_beat_edit(
     height: int = 1920,
     fps: int = 30,
 ) -> dict:
-    """Cut one video on the music's pattern and join the pieces in order.
+    """Cut one video on the BASS beat and join the pieces in order.
 
-    The music is studied first (repeating phrase / bar downbeats on the
-    Librosa grid - see _resolve_pattern_cuts); cuts land only on those
-    organized beats, not on every percussive hit. The video is sliced at
-    each chosen beat, a small forward jump is skipped at every boundary
-    so the cut is visible, and the slices are joined back in order.
+    Cuts come only from strong bass hits (30-130 Hz, snapped to the beat
+    grid - see _resolve_pattern_cuts). Vocals/melody/percussion never
+    drive a cut. The video is sliced at each bass beat, a small forward
+    jump is skipped at every boundary so the cut is visible, and the
+    slices are joined back in order.
 
     The source cursor moves STRICTLY forward and never wraps: the
     output timeline is shortened by the total skipped amount, so the
@@ -503,12 +503,12 @@ def build_single_video_beat_edit(
         ], timeout=900)
     prepared_duration = _get_duration(str(prepared_audio))
 
-    # Study the music's pattern (phrase repeats / bar downbeats), not
-    # every percussive hit. Cuts are in prepared-audio time.
+    # Bass hits only (30-130 Hz) - never vocals/percussion. Cuts are in
+    # prepared-audio time.
     beats, pattern_info = _resolve_pattern_cuts(str(prepared_audio))
     if loop_audio and prepared_duration > 0:
-        # The track loops under a longer video: the same pattern repeats
-        # every loop, so extend the chosen cuts by whole loop lengths.
+        # The track loops under a longer video: the same bass pattern
+        # repeats every loop, so extend the bass cuts by whole loops.
         loop_start = 0.0
         extended: list[float] = []
         while loop_start < source_duration:
@@ -618,12 +618,12 @@ def build_single_video_beat_edit(
         "beat_cuts": len(beat_frames),
         "beats": [round(frame / fps, 3) for frame in beat_frames],
         "selected_highlights": 0,
-        "cut_mode": "pattern_sequential_slice",
+        "cut_mode": "bass_sequential_slice",
         "pattern_mode": pattern_info.get("pattern_mode"),
         "bpm": pattern_info.get("bpm"),
         "detected_loop_sec": pattern_info.get("loop_sec"),
         "pattern_confidence": pattern_info.get("pattern_confidence"),
-        "transition": "video sliced on organized music-pattern beats and joined back in order with a forward jump at each cut; source never repeats",
+        "transition": "video sliced on bass beats only (no vocals) and joined back in order with a forward jump at each cut; source never repeats",
         "skip_per_cut_sec": round(skip_per_boundary, 3),
     }
 
@@ -777,34 +777,30 @@ def _build_montage_cut_boundaries(
 
 
 def _resolve_beat_cuts(master_audio: str) -> list[float]:
-    """Organized, pattern-aware beat cuts for /video.
+    """Bass-only beat cuts for /video.
 
-    The song is studied first; cuts are NOT taken from every percussive
-    hit (that felt random and shredded the edit):
-
-    1. Repeating-phrase (motif) starts, when the pattern is confident -
-       the cuts follow the part of the music that actually repeats.
-    2. Otherwise the Librosa grid: bar downbeats, with the downbeat
-       phase chosen by scoring each possible phase against the strong
-       bass hits, the motif starts and the percussion. When a repeating
-       loop length was found, cuts land every whole loop (rounded to
-       whole bars) instead of on every bar.
-    3. Strong bass hits snapped to the grid.
-    4. Last resort (no grid): percussion thinned to a regular stride
-       (~1.75s apart) so the rhythm stays even instead of random.
+    Cuts come ONLY from strong bass hits (30-130 Hz detector - kick/sub),
+    snapped onto the Librosa bar grid when available so they stay
+    organized on the beat. Vocals, melody and wide-band percussion are
+    deliberately NOT used: they made the cuts follow the singing instead
+    of the bass beat. If no bass hits are found, no cuts are invented.
     """
     cuts, _info = _resolve_pattern_cuts(master_audio)
     return cuts
 
 
 def _resolve_pattern_cuts(master_audio: str) -> tuple[list[float], dict]:
-    """Return (organized cut times, music-pattern info)."""
+    """Return (bass-only cut times, music info).
+
+    Bass hits only. The Librosa grid (when present) is used solely to
+    snap bass hits onto exact beats and to report BPM - never to invent
+    cuts from vocals/percussion/melody.
+    """
     info: dict = {
-        "pattern_mode": "none",
+        "pattern_mode": "bass_only",
         "bpm": 0.0,
         "loop_sec": None,
         "pattern_confidence": 0.0,
-        "bars_per_loop": None,
     }
     try:
         grid = analyze_beat_grid(master_audio) or {}
@@ -813,117 +809,29 @@ def _resolve_pattern_cuts(master_audio: str) -> tuple[list[float], dict]:
     grid_beats = sorted({round(float(b), 3) for b in (grid.get("beats") or []) if float(b) >= 0})
     bpm = float(grid.get("bpm") or 0.0)
     info["bpm"] = round(bpm, 2)
-    beat_interval = 60.0 / bpm if bpm > 0 else 0.0
-    if not beat_interval and len(grid_beats) >= 2:
-        gaps = [b - a for a, b in zip(grid_beats, grid_beats[1:]) if b > a]
-        if gaps:
-            beat_interval = float(np.median(gaps))
-
-    percussive: list[float] = []
-    bass: list[float] = []
-    motif: dict = {"loop_sec": None, "pattern_confidence": 0.0, "cut_times": []}
-    try:
-        percussive = [float(t) for t in detect_percussive_beats(master_audio) or []]
-    except Exception:
-        percussive = []
+    # ONLY the bass band (30-130 Hz). No percussive (70-4200 Hz) detector,
+    # no motif/melody (140-3000 Hz) analysis - those follow vocals and
+    # hats/snare, which is exactly what must NOT drive the cuts.
     try:
         bass = [float(t) for t in detect_bass_beats(master_audio) or []]
     except Exception:
         bass = []
-    try:
-        motif = find_repeating_music_cuts(master_audio) or motif
-    except Exception:
-        pass
-    motif_cuts = [float(t) for t in (motif.get("cut_times") or [])]
-    loop_sec = motif.get("loop_sec")
-    confidence = float(motif.get("pattern_confidence") or 0.0)
-    info["loop_sec"] = loop_sec
-    info["pattern_confidence"] = round(confidence, 3)
-
-    def _clean(cuts: list[float], *, min_gap: float = 0.4) -> list[float]:
-        out: list[float] = []
-        for cut in sorted(round(float(c), 3) for c in cuts):
-            if cut < 0.4:
-                continue
-            if out and cut - out[-1] < min_gap:
-                continue
-            out.append(cut)
-        return out
-
-    # 1. Confident repeating phrase starts win outright.
-    if len(motif_cuts) >= 2 and confidence >= 0.62:
-        chosen = snap_cuts_to_grid(motif_cuts, grid_beats) if grid_beats else motif_cuts
-        chosen = _clean(chosen)
-        if len(chosen) >= 2:
-            info["pattern_mode"] = "motif_phrase"
-            return chosen, info
-
-    # 2. Librosa grid: organized bar/phrase cuts on the best downbeat phase.
-    if len(grid_beats) >= 8 and beat_interval > 0:
-        def _near(hit: float, times: list[float], tol: float) -> bool:
-            return bool(times) and min(abs(hit - t) for t in times) <= tol
-
-        best_phase, best_score = 0, -1.0
-        for phase in range(4):
-            downbeats = grid_beats[phase::4]
-            score = 0.0
-            score += 3.0 * sum(1 for h in bass if _near(h, downbeats, 0.12))
-            score += 4.0 * sum(1 for h in motif_cuts if _near(h, downbeats, max(0.12, beat_interval * 0.4)))
-            score += 1.0 * sum(1 for h in percussive if _near(h, downbeats, 0.09))
-            if score > best_score:
-                best_phase, best_score = phase, score
-
-        bars_per_loop = 1
-        if loop_sec:
-            bars_per_loop = max(1, round(float(loop_sec) / (beat_interval * 4.0)))
-            info["bars_per_loop"] = bars_per_loop
-        step_beats = 4 * bars_per_loop
-        chosen = _clean(grid_beats[best_phase::step_beats])
-        # Too sparse for this track length: fall back one level at a time.
-        if len(chosen) < 2 and step_beats > 4:
-            chosen = _clean(grid_beats[best_phase::4])
-            bars_per_loop = 1
-        if len(chosen) < 2:
-            chosen = _clean(grid_beats[best_phase::2])
-        # Follow the active beat part only: don't cut through a silent
-        # intro/outro where no percussion or bass was detected at all.
-        active_hits = percussive or bass
-        if active_hits and len(chosen) >= 2:
-            active_start = min(active_hits) - beat_interval
-            active_end = max(active_hits) + beat_interval * 2.0
-            active = [c for c in chosen if active_start <= c <= active_end]
-            if len(active) >= 2:
-                chosen = active
-        if len(chosen) >= 2:
-            info["pattern_mode"] = "grid_phrase" if bars_per_loop > 1 else "grid_downbeats"
-            info["downbeat_phase"] = best_phase
-            return chosen, info
-
-    # 3. Strong bass hits, snapped to the grid when there is one.
-    if len(bass) >= 2:
-        chosen = snap_cuts_to_grid(bass, grid_beats) if grid_beats else list(bass)
-        chosen = _clean(chosen)
-        if len(chosen) >= 2:
-            info["pattern_mode"] = "bass_snapped"
-            return chosen, info
-
-    # 4. No grid: thin percussion to an even stride instead of every hit.
-    if len(percussive) >= 2:
-        gaps = [b - a for a, b in zip(percussive, percussive[1:]) if b > a]
-        median_gap = float(np.median(gaps)) if gaps else 0.5
-        stride = max(1, round(1.75 / median_gap)) if median_gap > 0 else 1
-        chosen = _clean(percussive[::stride])
-        if len(chosen) >= 2:
-            info["pattern_mode"] = "percussive_even_stride"
-            info["stride"] = stride
-            return chosen, info
-        info["pattern_mode"] = "percussive"
-        return _clean(percussive), info
-
-    if grid_beats:
-        info["pattern_mode"] = "grid"
-        return _clean(grid_beats), info
-    return _clean(bass), info
+    info["bass_cuts"] = len(bass)
+    if not bass:
+        # No bass beat in the track: invent no vocal/percussion cuts.
+        info["pattern_mode"] = "bass_only_none_found"
+        return [], info
+    # Align the strong bass hits to the exact musical beat when a grid
+    # exists; otherwise keep the bass hit times as detected.
+    chosen = snap_cuts_to_grid(bass, grid_beats) if grid_beats else list(bass)
+    out: list[float] = []
+    for cut in sorted(round(float(c), 3) for c in chosen):
+        if cut < 0.4:
+            continue
+        if out and cut - out[-1] < 0.4:
+            continue
+        out.append(cut)
+    return out, info
 
 
 def build_beat_montage(

@@ -31,7 +31,7 @@ class SingleVideoOffsetFallbackTests(unittest.TestCase):
                  patch("beat_montage.prepare_music_track", return_value=10.0), \
                  patch("beat_montage._resolve_pattern_cuts", return_value=(
                      [2.0, 4.0, 6.0],
-                     {"pattern_mode": "grid_downbeats", "bpm": 120.0, "loop_sec": None, "pattern_confidence": 0.0},
+                     {"pattern_mode": "bass_only", "bpm": 120.0, "loop_sec": None, "pattern_confidence": 0.0},
                  )), \
                  patch("beat_montage._find_highlight_offsets", return_value=[1.0]), \
                  patch("beat_montage._render_original_video_segment") as render_segment, \
@@ -60,44 +60,43 @@ class SingleVideoOffsetFallbackTests(unittest.TestCase):
         last_count = render_segment.call_args_list[-1].args[3]
         self.assertEqual(source_starts[-1] + last_count, 300)
 
-    def test_pattern_cuts_are_organized_not_every_percussive_hit(self):
+    def test_cuts_come_from_bass_only_not_vocals_or_percussion(self):
         from beat_montage import _resolve_pattern_cuts
 
-        # 120 BPM grid (0.5s beats). Every beat is a percussive hit, bass
-        # hits land on bar 1 of every 4 beats, motif confident at 2s.
+        # Bass hits every 2s. Percussion/vocal-pattern detectors would
+        # return completely different times - they must be ignored.
+        grid_beats = [round(0.5 * i, 3) for i in range(1, 41)]
+        bass_hits = [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0]
+        with patch("beat_montage.analyze_beat_grid", return_value={
+                     "bpm": 120.0, "beats": grid_beats, "downbeats": grid_beats[::4]}), \
+             patch("beat_montage.detect_bass_beats", return_value=bass_hits) as bass_detect, \
+             patch("beat_montage.detect_percussive_beats", return_value=[0.7, 1.3, 3.1, 5.9]) as perc_detect, \
+             patch("beat_montage.find_repeating_music_cuts", return_value={
+                 "loop_sec": 2.0, "pattern_confidence": 0.99,
+                 "cut_times": [0.7, 2.7, 4.7, 6.7]}) as motif_detect:
+            cuts, info = _resolve_pattern_cuts("music.mp3")
+
+        self.assertEqual(info["pattern_mode"], "bass_only")
+        self.assertEqual(cuts, bass_hits)
+        bass_detect.assert_called_once()
+        perc_detect.assert_not_called()
+        motif_detect.assert_not_called()
+
+    def test_no_bass_means_no_cuts_invented_from_vocals(self):
+        from beat_montage import _resolve_pattern_cuts
+
         grid_beats = [round(0.5 * i, 3) for i in range(1, 41)]
         with patch("beat_montage.analyze_beat_grid", return_value={
                      "bpm": 120.0, "beats": grid_beats, "downbeats": grid_beats[::4]}), \
+             patch("beat_montage.detect_bass_beats", return_value=[]), \
              patch("beat_montage.detect_percussive_beats", return_value=grid_beats), \
-             patch("beat_montage.detect_bass_beats", return_value=[2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0]), \
              patch("beat_montage.find_repeating_music_cuts", return_value={
-                 "loop_sec": 2.0, "pattern_confidence": 0.9,
-                 "cut_times": [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0]}):
+                 "loop_sec": 2.0, "pattern_confidence": 0.99,
+                 "cut_times": [2.0, 4.0, 6.0]}):
             cuts, info = _resolve_pattern_cuts("music.mp3")
 
-        # Organized phrase starts only - far fewer than every 0.5s hit.
-        self.assertEqual(info["pattern_mode"], "motif_phrase")
-        self.assertEqual(cuts, [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0])
-        self.assertLess(len(cuts), len(grid_beats) // 2)
-
-    def test_grid_downbeats_chosen_when_no_confident_motif(self):
-        from beat_montage import _resolve_pattern_cuts
-
-        grid_beats = [round(0.5 * i, 3) for i in range(1, 41)]
-        with patch("beat_montage.analyze_beat_grid", return_value={
-                     "bpm": 120.0, "beats": grid_beats, "downbeats": grid_beats[::4]}), \
-             patch("beat_montage.detect_percussive_beats", return_value=grid_beats), \
-             patch("beat_montage.detect_bass_beats", return_value=[2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0]), \
-             patch("beat_montage.find_repeating_music_cuts", return_value={
-                 "loop_sec": None, "pattern_confidence": 0.1, "cut_times": []}):
-            cuts, info = _resolve_pattern_cuts("music.mp3")
-
-        # Bar downbeats (every 4th beat, phase aligned to bass), not
-        # every percussive hit.
-        self.assertEqual(info["pattern_mode"], "grid_downbeats")
-        self.assertTrue(cuts)
-        self.assertTrue(all(abs(c - round(c)) < 1e-6 for c in cuts))
-        self.assertLess(len(cuts), len(grid_beats))
+        self.assertEqual(cuts, [])
+        self.assertEqual(info["pattern_mode"], "bass_only_none_found")
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is required")
@@ -121,14 +120,14 @@ class SingleVideoBeatEditTests(unittest.TestCase):
             self.assertEqual(video_result.returncode, 0, video_result.stderr[-1000:])
             _make_media(music, "sine=frequency=70:sample_rate=48000:duration=2.0")
 
-            # Pattern resolver decides the cuts now (organized beats, not
-            # every hit). Feed it a fixed organized pattern to verify the
+            # Bass resolver decides the cuts now. Feed it fixed bass hits
+            # to verify the
             # slicing/joining pipeline end-to-end.
             beat_times = [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0]
             with patch("beat_montage._resolve_pattern_cuts", return_value=(
                     beat_times,
-                    {"pattern_mode": "grid_phrase", "bpm": 120.0,
-                     "loop_sec": 8.0, "pattern_confidence": 0.9},
+                    {"pattern_mode": "bass_only", "bpm": 120.0,
+                     "loop_sec": None, "pattern_confidence": 0.0},
                  )) as resolve:
                 output = temp / "edited.mp4"
                 result = build_single_video_beat_edit(
@@ -144,16 +143,17 @@ class SingleVideoBeatEditTests(unittest.TestCase):
                     fps=15,
                 )
 
-            # Timeline is shortened by the forward jumps, so pattern
-            # beats beyond the new end are not reached - but every cut
-            # that remains lands exactly on a pattern beat.
+            # Timeline is shortened by the forward jumps, so bass beats
+            # beyond the new end are not reached - but every cut
+            # that remains lands exactly on a bass beat.
             self.assertGreaterEqual(result["beat_cuts"], 5)
             self.assertLess(result["beat_cuts"], len(beat_times))
             self.assertTrue(all(b in beat_times for b in result["beats"]))
-            self.assertEqual(result["cut_mode"], "pattern_sequential_slice")
-            self.assertEqual(result["pattern_mode"], "grid_phrase")
+            self.assertEqual(result["cut_mode"], "bass_sequential_slice")
+            self.assertEqual(result["pattern_mode"], "bass_only")
             self.assertIn("joined back in order", result["transition"])
             self.assertIn("never repeats", result["transition"])
+            self.assertIn("bass beats only (no vocals)", result["transition"])
             resolve.assert_called_once_with(str(temp / "work" / "prepared_audio.m4a"))
             probe = subprocess.run(
                 [
