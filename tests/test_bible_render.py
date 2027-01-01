@@ -198,15 +198,35 @@ class BibleRenderCommandTests(unittest.TestCase):
         self.assertIn("xfade=transition=dissolve", joined_graph)
         self.assertNotIn("drawtext", "".join(commands[0]))
 
-    def test_photo_segments_are_grouped_into_about_eight_second_holds(self):
+    def test_photo_segments_use_variable_sentence_aligned_holds(self):
+        # Boundaries at 2s/12s: first hold runs 0-12s (first boundary at/after
+        # the 5s minimum), second is the 12s tail — no fixed 8s grid.
         segments = [
             ("one.jpg", 0.0, 2.0, False),
             ("two.jpg", 0.0, 10.0, False),
             ("three.jpg", 0.0, 12.0, False),
         ]
         retimed = retime_still_segments(segments, duration=24.0)
-        self.assertEqual([segment[0] for segment in retimed], ["two.jpg", "two.jpg", "three.jpg"])
-        self.assertEqual([segment[2] for segment in retimed], [8.0, 8.0, 8.0])
+        self.assertEqual([segment[0] for segment in retimed], ["two.jpg", "three.jpg"])
+        self.assertEqual([segment[2] for segment in retimed], [12.0, 12.0])
+
+    def test_retime_holds_never_exceed_max_or_dip_below_min(self):
+        segments = [("one.jpg", 0.0, 60.0, False)]
+        retimed = retime_still_segments(segments, duration=60.0)
+        lengths = [segment[2] for segment in retimed]
+        self.assertEqual(lengths, [15.0, 15.0, 15.0, 15.0])
+        self.assertTrue(all(5.0 <= length <= 15.0 for length in lengths))
+
+    def test_retime_follows_narration_sentence_ends_from_cues(self):
+        segments = [("one.jpg", 0.0, 20.0, False), ("two.jpg", 0.0, 20.0, False)]
+        cues = [
+            {"start": 0, "end": 3, "text": "Too early."},
+            {"start": 3, "end": 9, "text": "First real sentence."},
+            {"start": 9, "end": 17, "text": "Second sentence here."},
+            {"start": 17, "end": 40, "text": "Tail."},
+        ]
+        retimed = retime_still_segments(segments, duration=40.0, cues=cues)
+        self.assertEqual([segment[2] for segment in retimed], [9.0, 8.0, 15.0, 8.0])
 
     def test_mixed_video_segments_are_not_retimed(self):
         segments = [("clip.mp4", 0.0, 3.0, True), ("photo.jpg", 0.0, 5.0, False)]
@@ -261,6 +281,8 @@ class BibleRenderCommandTests(unittest.TestCase):
             {"start": 8.0, "end": 14.0, "text": "John 3:16 describes the promise."},
         ]
         beats = _capcut_story_beats(cues, 14.0)
+        # Variable holds: the 4s sentence is under the 5s minimum, so the
+        # first beat runs to the 8s sentence end; the 6s tail stands alone.
         self.assertEqual(len(beats), 2)
         self.assertEqual((beats[0]["start"], beats[0]["end"]), (0.0, 8.0))
         self.assertIn("Look closely", beats[0]["text"])

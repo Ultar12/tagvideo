@@ -11,9 +11,11 @@ import json
 import math
 import os
 import random
+import re
 import shlex
 import shutil
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 
 from renderer import render_scene_clip, stitch_clips_chunked, finalize_youtube_video
@@ -38,6 +40,8 @@ from video_enhancer import build_enhance_filter, strip_metadata_flags
 from visual_matcher import (
     build_capcut_visual_plan,
     build_visual_plan,
+    MAX_HOLD_SECONDS,
+    MIN_HOLD_SECONDS,
 )
 from video_dimensions import get_dimensions_for_aspect, probe_media_dimensions
 
@@ -48,7 +52,13 @@ from story_video import CANVASES, CanvasSpec, detect_canvas, render_story_from_p
 from remotion_video import render_with_remotion
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-BIBLE_STILL_HOLD_SECONDS = 8.0
+# Variable Bible still holds: 5-15s, ending at sentence boundaries (see
+# visual_matcher.MIN/MAX_HOLD_SECONDS and TG_TAG bible_storyboard). The old
+# fixed 8.0s hold forced every photo change onto an even mechanical grid.
+BIBLE_MIN_HOLD_SECONDS = MIN_HOLD_SECONDS
+BIBLE_MAX_HOLD_SECONDS = MAX_HOLD_SECONDS
+# Back-compat alias (older imports/tests referenced the fixed 8s name).
+BIBLE_STILL_HOLD_SECONDS = BIBLE_MAX_HOLD_SECONDS
 AI_DIRECTOR_LAYOUTS = {"full_bleed", "inset_blur", "split_detail"}
 AI_DIRECTOR_MOTIONS = {
     "push_in", "pull_out", "pan_left", "pan_right", "pan_up", "pan_down", "hold",
@@ -388,15 +398,35 @@ def merge_ai_scene_directions(
 def retime_still_segments(
     segments: list[tuple],
     duration: float,
-    hold_seconds: float = BIBLE_STILL_HOLD_SECONDS,
+    hold_seconds: float | None = None,
+    *,
+    cues: Iterable | None = None,
+    min_hold_seconds: float = BIBLE_MIN_HOLD_SECONDS,
+    max_hold_seconds: float = BIBLE_MAX_HOLD_SECONDS,
 ) -> list[tuple]:
-    """Spread photo changes over roughly eight-second, narration-guided slots."""
-    if not segments or duration <= 0 or hold_seconds <= 0:
+    """Retime stills to variable 5-15s holds following sentence boundaries.
+
+    Boundaries come from ``cues`` when given (the same grouping TG_TAG's
+    ``build_story_beats`` and ``visual_matcher._capcut_story_beats`` use);
+    otherwise they are derived from the segments' own boundaries, snapped
+    forward to the first boundary at/after the minimum hold and never
+    exceeding the maximum hold. A trailing stub under the minimum is
+    merged into the previous hold. ``hold_seconds`` is kept for callers
+    that still pass it: it now sets the *maximum* hold (``6.0`` in tests
+    therefore means 5-6s holds).
+    """
+    if not segments or duration <= 0:
         return segments
     if any(segment[3] for segment in segments):
         return segments
+    duration = float(duration)
+    if hold_seconds is not None:
+        max_hold_seconds = max(float(min_hold_seconds), float(hold_seconds))
+    min_hold = max(0.1, float(min_hold_seconds))
+    max_hold = max(min_hold, float(max_hold_seconds))
+    if duration < min_hold:
+        return segments
 
-    slot_count = max(1, round(float(duration) / float(hold_seconds)))
     timeline: list[tuple] = []
     cursor = 0.0
     for segment in segments:
@@ -405,15 +435,45 @@ def retime_still_segments(
         timeline.append((path, cursor, end, *segment[3:]))
         cursor = end
 
+    # Candidate cut points: sentence ends from the narration cues when we
+    # have them, else the segments' own boundaries (the matcher already
+    # aligned those to narration).
+    cuts: list[float] = []
+    if cues:
+        for cue in cues:
+            try:
+                text = str(cue.get("text", "") if isinstance(cue, dict) else getattr(cue, "text", "") or "")
+                end = float(cue.get("end", 0.0) if isinstance(cue, dict) else getattr(cue, "end", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if end > 0 and re.search(r"[.!?][\"’']?$", text.strip()):
+                cuts.append(end)
+    if not cuts:
+        cuts = [item[2] for item in timeline]
+    cuts = sorted({round(min(duration, max(0.0, cut)), 6) for cut in cuts})
+
+    boundaries = [0.0]
+    while boundaries[-1] < duration - 1e-6:
+        start = boundaries[-1]
+        hard_cap = min(duration, start + max_hold)
+        nxt = next(
+            (cut for cut in cuts if start + min_hold - 1e-6 <= cut <= hard_cap + 1e-6),
+            hard_cap,
+        )
+        if nxt <= start + 1e-6:
+            nxt = hard_cap
+        boundaries.append(round(float(nxt), 6))
+    # Merge a trailing stub under the minimum into the previous hold.
+    if len(boundaries) > 2 and duration - boundaries[-2] < min_hold - 1e-6:
+        boundaries.pop(-2)
+
     retimed: list[tuple] = []
-    for index in range(slot_count):
-        slot_start = float(duration) * index / slot_count
-        slot_end = float(duration) * (index + 1) / slot_count
+    for slot_start, slot_end in zip(boundaries, boundaries[1:]):
         chosen = max(
             timeline,
             key=lambda item: max(0.0, min(slot_end, item[2]) - max(slot_start, item[1])),
         )
-        retimed.append((chosen[0], 0.0, slot_end - slot_start, False, *chosen[4:]))
+        retimed.append((chosen[0], 0.0, round(slot_end - slot_start, 6), False, *chosen[4:]))
     return retimed
 
 
@@ -597,6 +657,7 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
         segments: list[tuple] = []
         visual_plan_name = files.get("visual_plan")
         visual_cues_name = files.get("visual_cues")
+        bible_cues: list | None = None
         generated_plan_on_trimmed_timeline = False
         if not visual_plan_name and visual_cues_name:
             cues_path = job_dir / visual_cues_name
@@ -616,6 +677,8 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                             continue
                         shifted.append({**cue, "start": max(0.0, c_start), "end": c_end})
                     cues = shifted
+                if isinstance(cues, list):
+                    bible_cues = cues
             except (OSError, ValueError) as exc:
                 raise RuntimeError(f"The narration cue file could not be read: {exc}") from exc
             image_paths = [path for path in media_paths if Path(path).suffix.lower() in IMAGE_EXTS]
@@ -678,7 +741,9 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
                 if not progressed:
                     raise RuntimeError("Bible visuals have no usable duration.")
         if all(Path(path).suffix.lower() in IMAGE_EXTS for path in media_paths) and not capcut_storyboard:
-            segments = retime_still_segments(segments, voiceover_duration)
+            segments = retime_still_segments(
+                segments, voiceover_duration, cues=bible_cues,
+            )
         render_bible_video_chunked(
             segments, str(output), str(voiceover_path), str(background_music_path),
             duration_seconds=voiceover_duration,

@@ -16,6 +16,13 @@ logger = logging.getLogger(__name__)
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 DEFAULT_MODEL_NAME = "clip-ViT-B-32"
 DEFAULT_MIN_SCORE = 0.18
+# Variable Bible holds (still-image durations): a hold ends at the first
+# sentence boundary at/after MIN_HOLD_SECONDS, hard-capped at
+# MAX_HOLD_SECONDS. Mirrors TG_TAG bible_storyboard.MIN/MAX_HOLD_SECONDS —
+# keep the two in sync. A trailing stub under the minimum is merged into
+# the previous hold so no hold is under 5s (whole-video-shorter aside).
+MIN_HOLD_SECONDS = 5.0
+MAX_HOLD_SECONDS = 15.0
 _MODEL = None
 
 
@@ -135,7 +142,11 @@ def _slot_queries(
 
 
 def _capcut_story_beats(cues: Iterable[Any], duration: float) -> list[dict[str, Any]]:
-    """Group short transcript cues into narration-sized editorial beats."""
+    """Group short transcript cues into narration-sized editorial beats.
+
+    Same variable-hold rule as the Bible storyboard: flush at the first
+    sentence end at/after MIN_HOLD_SECONDS, hard cap MAX_HOLD_SECONDS.
+    """
     normalised = _normalise_cues(cues, duration)
     if not normalised:
         return []
@@ -153,13 +164,15 @@ def _capcut_story_beats(cues: Iterable[Any], duration: float) -> list[dict[str, 
         active.clear()
 
     for cue in normalised:
+        if active and cue["end"] - active[0]["start"] > MAX_HOLD_SECONDS:
+            flush()
         active.append(cue)
         span = active[-1]["end"] - active[0]["start"]
         sentence_end = bool(re.search(r"[.!?][\"’']?$", cue["text"].strip()))
-        if span >= 7.0 and (sentence_end or span >= 12.0):
+        if span >= MAX_HOLD_SECONDS or (span >= MIN_HOLD_SECONDS and sentence_end):
             flush()
     flush()
-    if len(groups) > 1 and groups[-1]["end"] - groups[-1]["start"] < 3.5:
+    if len(groups) > 1 and groups[-1]["end"] - groups[-1]["start"] < MIN_HOLD_SECONDS:
         groups[-2]["end"] = groups[-1]["end"]
         groups[-2]["text"] = f"{groups[-2]['text']} {groups[-1]['text']}".strip()
         groups.pop()
