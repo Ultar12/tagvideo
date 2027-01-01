@@ -64,8 +64,21 @@ The first story/character render downloads Chrome Headless Shell once
 Bible photo changes are guided by the supplied voiceover visual matches, then
 grouped into roughly 8-second holds (usually 7–9 seconds) so the slideshow does
 not switch images on every short narration cue. The audio and subtitle timeline
-remain unchanged. Bible transitions use fades, fade-to-black, and dissolves;
-they do not fade to white.
+remain unchanged.
+
+TG_TAG's `/bible` flow now asks its LLM to **study the uploaded images**
+(vision descriptions of what each one shows) and then assigns each narration
+beat the image matching the words being spoken at that moment, together with
+that beat's layout, motion, grade, and the fade used to enter it. The plan
+rides in the existing `creative_directions` file (`image` = still index in
+upload order, or null); this renderer validates every value again against
+the calm xfade allowlist (fade, fadeblack, dissolve, fadewhite, fadegrays,
+squeezev/h, smoothleft/right/up/down) and only then honours it. Any missing,
+malformed, or out-of-range assignment falls back to the CLIP/Gemma visual
+matcher below — the render never fails because of the plan. Remotion is
+deliberately **not** used for Bible renders: a 30-minute 4K/60 slideshow
+through React would be slower and riskier than this chunked FFmpeg renderer,
+which stays the Bible engine (Remotion serves `/story` and `/manim`).
 
 The installer places Ollama on the EC2 host, enables its system service, and
 pulls `gemma4:e4b` (or the model selected by `OLLAMA_MODEL`). Bible image study

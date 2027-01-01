@@ -295,7 +295,14 @@ def _capcut_layout_graph(
 _AI_LAYOUTS = {"full_bleed", "inset_blur", "split_detail"}
 _AI_MOTIONS = {"push_in", "pull_out", "pan_left", "pan_right", "pan_up", "pan_down", "hold"}
 _AI_GRADES = {"natural", "warm", "cool", "muted", "high_contrast"}
-_AI_TRANSITIONS = {"fade", "fadeblack", "dissolve"}
+# Calm xfade family the LLM director may choose per beat (mirrors TG_TAG
+# bible_storyboard.ALLOWED_TRANSITIONS). Default fallback cycle stays the
+# gentle fade/fadeblack/dissolve trio in BIBLE_XFADE_TRANSITIONS.
+_AI_TRANSITIONS = {
+    "fade", "fadeblack", "dissolve",
+    "fadewhite", "fadegrays", "squeezev", "squeezeh",
+    "smoothleft", "smoothright", "smoothup", "smoothdown",
+}
 
 
 def _ai_director_graph(

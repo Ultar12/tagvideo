@@ -53,7 +53,13 @@ AI_DIRECTOR_LAYOUTS = {"full_bleed", "inset_blur", "split_detail"}
 AI_DIRECTOR_MOTIONS = {
     "push_in", "pull_out", "pan_left", "pan_right", "pan_up", "pan_down", "hold",
 }
-AI_DIRECTOR_TRANSITIONS = {"fade", "fadeblack", "dissolve"}
+# Calm xfade family (mirrors TG_TAG bible_storyboard.ALLOWED_TRANSITIONS and
+# photo_video._AI_TRANSITIONS). Only these ever reach the ffmpeg xfade filter.
+AI_DIRECTOR_TRANSITIONS = {
+    "fade", "fadeblack", "dissolve",
+    "fadewhite", "fadegrays", "squeezev", "squeezeh",
+    "smoothleft", "smoothright", "smoothup", "smoothdown",
+}
 AI_DIRECTOR_GRADES = {"natural", "warm", "cool", "muted", "high_contrast"}
 HVID_AUDIO_FILTER = (
     "equalizer=f=100:t=q:w=1:g=1.5,equalizer=f=3500:t=q:w=1:g=1.2,"
@@ -286,9 +292,11 @@ def validate_ai_scene_directions(payload: object) -> dict | None:
     if not payload["beats"]:
         return None
     normalized = {"version": 1, "story_thesis": payload["story_thesis"], "beats": []}
-    expected_keys = {"start", "end", "layout", "motion", "transition", "grade"}
+    style_keys = {"start", "end", "layout", "motion", "transition", "grade"}
     for beat in payload["beats"]:
-        if not isinstance(beat, dict) or set(beat) != expected_keys:
+        # v1 style-only beats have exactly the style keys; the upgraded
+        # TG_TAG assignment plan also carries "image" (still index or null).
+        if not isinstance(beat, dict) or set(beat) not in (style_keys, style_keys | {"image"}):
             return None
         start, end = beat.get("start"), beat.get("end")
         if (isinstance(start, bool) or not isinstance(start, (int, float)) or
@@ -306,9 +314,15 @@ def validate_ai_scene_directions(payload: object) -> dict | None:
                 beat.get("transition") not in AI_DIRECTOR_TRANSITIONS or
                 beat.get("grade") not in AI_DIRECTOR_GRADES):
             return None
+        # Optional LLM image assignment: index into the uploaded stills in
+        # upload order. Anything unusable becomes None (matcher keeps beat).
+        image_index = beat.get("image")
+        if isinstance(image_index, bool) or not isinstance(image_index, int) or image_index < 0:
+            image_index = None
         normalized["beats"].append({
             "start": start, "end": end, "layout": beat["layout"],
             "motion": beat["motion"], "transition": beat["transition"], "grade": beat["grade"],
+            "image": image_index,
         })
     return normalized
 
@@ -325,8 +339,17 @@ def load_ai_scene_directions(job_dir: Path, filename: str | None) -> dict | None
 
 def merge_ai_scene_directions(
     segments: list[tuple], directions: dict, *, timeline_offset: float = 0.0,
+    image_paths: list[str] | None = None,
 ) -> list[tuple]:
-    """Attach the best time-overlapping direction to each matched visual segment."""
+    """Attach the best time-overlapping direction to each matched visual segment.
+
+    When the LLM assignment plan gives a beat an ``image`` index, that still
+    (in upload order) replaces the segment's media — so the image shown is
+    the one depicting what is being spoken at that moment. Segments keep
+    their (path, start, length, is_video[, ...]) shape; a still assignment
+    always sets is_video=False. Out-of-range/missing indexes keep the
+    matcher's segment untouched (safe fallback).
+    """
     if not directions or not directions.get("beats"):
         return segments
     beats = [
@@ -352,6 +375,10 @@ def merge_ai_scene_directions(
         if ranked:
             beat = max(ranked, key=lambda item: item[:3])[3]
             scene = {key: beat[key] for key in ("layout", "motion", "transition", "grade")}
+            assigned = beat.get("image")
+            if (image_paths and isinstance(assigned, int) and not isinstance(assigned, bool)
+                    and 0 <= assigned < len(image_paths)):
+                segment = (image_paths[assigned], segment[1], segment[2], False, *segment[4:])
             merged.append((*segment, scene))
         else:
             merged.append(segment)
@@ -619,6 +646,12 @@ def render_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
             if scene_directions:
                 segments = merge_ai_scene_directions(
                     segments, scene_directions, timeline_offset=timeline_offset,
+                    # LLM "image" indexes refer to stills in upload order;
+                    # media_paths preserves the TG_TAG upload order.
+                    image_paths=[
+                        path for path in media_paths
+                        if Path(path).suffix.lower() in IMAGE_EXTS
+                    ],
                 )
                 ai_directions_applied = any(len(segment) > 4 for segment in segments)
         if not segments:

@@ -86,6 +86,83 @@ class BibleRenderCommandTests(unittest.TestCase):
         self.assertEqual([segment[0] for segment in retimed], ["first.jpg", "second.jpg"])
         self.assertEqual([segment[4]["motion"] for segment in retimed], ["pan_left", "pull_out"])
 
+    def test_widened_calm_transitions_validate_and_render(self):
+        directions = self._directions(first_end=7, second_start=3)
+        directions["beats"][0]["transition"] = "smoothleft"
+        directions["beats"][1]["transition"] = "fadewhite"
+        validated = validate_ai_scene_directions(directions)
+        self.assertIsNotNone(validated)
+        self.assertEqual(validated["beats"][0]["transition"], "smoothleft")
+        self.assertEqual(validated["beats"][1]["transition"], "fadewhite")
+        bad = self._directions()
+        bad["beats"][0]["transition"] = "circlecrop"
+        self.assertIsNone(validate_ai_scene_directions(bad))
+
+    def test_llm_image_assignment_replaces_segment_media_and_survives_retime(self):
+        directions = self._directions(first_end=6, second_start=6)
+        directions["beats"][0]["image"] = 1
+        directions["beats"][1]["image"] = 0
+        validated = validate_ai_scene_directions(directions)
+        self.assertEqual([b["image"] for b in validated["beats"]], [1, 0])
+        segments = merge_ai_scene_directions(
+            [("first.jpg", 0.0, 6.0, False), ("second.jpg", 0.0, 6.0, False)],
+            validated,
+            image_paths=["first.jpg", "second.jpg"],
+        )
+        self.assertEqual([s[0] for s in segments], ["second.jpg", "first.jpg"])
+        retimed = retime_still_segments(segments, duration=12.0, hold_seconds=6.0)
+        self.assertEqual([s[0] for s in retimed], ["second.jpg", "first.jpg"])
+        self.assertEqual([s[4]["motion"] for s in retimed], ["pan_left", "pull_out"])
+
+    def test_image_assignment_out_of_range_or_null_keeps_matcher_segment(self):
+        directions = self._directions(first_end=6, second_start=6)
+        directions["beats"][0]["image"] = 99
+        directions["beats"][1]["image"] = None
+        validated = validate_ai_scene_directions(directions)
+        # Validator keeps any non-negative int (it doesn't know the still
+        # count); the range check happens at merge time below.
+        self.assertEqual([b["image"] for b in validated["beats"]], [99, None])
+        segments = merge_ai_scene_directions(
+            [("first.jpg", 0.0, 6.0, False), ("second.jpg", 0.0, 6.0, False)],
+            validated, image_paths=["first.jpg", "second.jpg"],
+        )
+        self.assertEqual([s[0] for s in segments], ["first.jpg", "second.jpg"])
+        # Without image_paths (old callers) assignment is ignored safely.
+        segments2 = merge_ai_scene_directions(
+            [("first.jpg", 0.0, 6.0, False)], validate_ai_scene_directions(
+                {**self._directions(first_end=6, second_start=6),
+                 "beats": [{**self._directions()["beats"][0], "image": 0}]}),
+        )
+        self.assertEqual(segments2[0][0], "first.jpg")
+
+    def test_ai_render_uses_llm_chosen_smooth_fade(self):
+        segments = [
+            ("first.jpg", 0.0, 6.0, False,
+             {"layout": "full_bleed", "motion": "push_in", "transition": "fade", "grade": "natural"}),
+            ("second.jpg", 0.0, 6.0, False,
+             {"layout": "full_bleed", "motion": "pull_out", "transition": "smoothleft", "grade": "natural"}),
+        ]
+        commands = []
+
+        class Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(command, **kwargs):
+            commands.append(command)
+            return Result()
+
+        with tempfile.TemporaryDirectory(prefix="tagvideo-ai-fade-") as temp_dir:
+            with patch("photo_video.subprocess.run", side_effect=fake_run):
+                render_bible_video_chunked(
+                    segments, str(Path(temp_dir) / "out.mp4"), "voice.wav", "music.wav",
+                    duration_seconds=12, subtitle_path="captions.ass", work_dir=temp_dir,
+                    width=320, height=180, ai_director=True,
+                )
+        joined = "".join(str(c) for c in commands)
+        self.assertIn("xfade=transition=smoothleft", joined)
+
     def test_ai_render_options_use_fixed_layout_motion_grade_and_transition_filters(self):
         segments = [
             ("first.jpg", 0.0, 6.0, False,
