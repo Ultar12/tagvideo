@@ -1,0 +1,48 @@
+"""General /ai chat (Telegram /ai + browser UI) — NOT novel logic.
+
+Sits on the shared engine in ``endpoint_ai`` alongside (but completely
+separate from) ``novel_ai``:
+
+    endpoint_ai  -> shared Instructor client, model, retries, token cap
+    novel_ai     -> chapter schemas + novel prompts only
+    ai_chat      -> THIS file: general chat schema + prompt only
+
+Instructor guarantees the ChatReply shape, so Telegram never has to guess
+whether the model returned a usable answer, and the UI can render
+follow-ups without string parsing.
+"""
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+from endpoint_ai import create_structured
+
+__all__ = ["ChatReply", "chat_structured"]
+
+
+class ChatReply(BaseModel):
+    """Structured reply for general /ai chat."""
+
+    answer: str = Field(description="The assistant's answer to the user")
+    follow_up_questions: list[str] = Field(
+        default_factory=list,
+        description="At most 3 useful follow-up questions the user might ask next",
+    )
+    used_context: bool = Field(
+        default=False,
+        description="True if retrieved RAG passages were provided and used",
+    )
+
+
+def chat_structured(messages: list[dict], model: str | None = None,
+                    used_context: bool = False) -> ChatReply:
+    """General chat as a structured ChatReply.
+
+    ``messages`` is the caller's OpenAI-style history; the caller is
+    responsible for token-budgeting it (TG_TAG uses novel_context budgets;
+    the endpoint also caps total characters as a safety net).
+    """
+    reply = create_structured(ChatReply, messages, model=model)
+    reply.used_context = bool(used_context)
+    reply.follow_up_questions = (reply.follow_up_questions or [])[:3]
+    return reply

@@ -1,4 +1,5 @@
 .env
 temp/
+rag_data/
 __pycache__/
 *.py[cod]

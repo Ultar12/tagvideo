@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tagvideo — Novel AI + RAG</title>
+<style>
+  body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:920px;padding:0 1rem;line-height:1.45}
+  h1{font-size:1.4rem} h2{font-size:1.1rem;margin-top:2rem}
+  label{display:block;margin:.6rem 0 .2rem;font-weight:600}
+  input,textarea,select{width:100%;padding:.5rem;border:1px solid #bbb;border-radius:6px}
+  button{margin-top:.6rem;padding:.55rem 1.1rem;border:0;border-radius:6px;background:#111;color:#fff;cursor:pointer}
+  button.secondary{background:#555}
+  pre{background:#111;color:#e8e8e8;padding:1rem;border-radius:8px;white-space:pre-wrap;word-break:break-word;max-height:460px;overflow:auto}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+  .hint{color:#555;font-size:.9rem}
+  .meter{height:8px;background:#e5e5e5;border-radius:4px;overflow:hidden}
+  .meter>div{height:100%;background:#2e7d32;width:0%}
+  @media(max-width:640px){.row{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<h1>tagvideo — Novel AI (Instructor) + RAG</h1>
+<p>Smart context: manuscripts are chunked + embedded once; each request retrieves only the
+top-k relevant passages. Critical canon is placed first/last (lost-in-the-middle guard),
+and every prompt is token-budgeted (~4 chars/token) instead of dumping whole books.</p>
+
+<label for="token">VIDEO_ENGINE_TOKEN (stored only in this browser tab)</label>
+<input id="token" type="password" autocomplete="off">
+<button id="btnStatus" class="secondary">Check endpoint status</button>
+<p class="hint" id="statusLine">Status not checked yet.</p>
+
+<h2>1 · Index a manuscript (RAG)</h2>
+<label for="collection">Collection name</label>
+<input id="collection" value="my-novel">
+<label for="docText">Document text (paste a chapter / manuscript excerpt)</label>
+<textarea id="docText" rows="8" placeholder="Paste novel text here..."></textarea>
+<p class="hint"><span id="docTokens">0</span> tokens est. · indexed in ~900-char chunks with overlap; only top-k chunks are sent per request.</p>
+<button id="btnIndex">Chunk + embed + index</button>
+
+<h2>2 · Ask the manuscript (RAG + structured answer)</h2>
+<label for="question">Question</label>
+<input id="question" placeholder="What happened at the market in chapter 1?">
+<label for="topk">Passages to retrieve (top-k) — fewer = cheaper/faster, more = wider recall</label>
+<input id="topk" type="number" value="4" min="1" max="12">
+<button id="btnAsk">Retrieve top-k + answer</button>
+
+<h2>3 · AI chat (same /ai as Telegram)</h2>
+<p class="hint">General chat through <code>POST /v1/ai/chat</code> — structured
+answer + follow-ups. Optionally grounded in the collection above: leave the
+collection filled to retrieve top-k passages for your latest message, or clear
+it for plain chat. History is kept only in this tab and token-budgeted.</p>
+<div id="chatLog" style="border:1px solid #bbb;border-radius:8px;padding:.8rem;min-height:120px;max-height:360px;overflow:auto;background:#fafafa"></div>
+<label for="chatInput">Message</label>
+<textarea id="chatInput" rows="3" placeholder="Ask anything… (Enter sends, Shift+Enter = new line)"></textarea>
+<p class="hint"><span id="chatTokens">0</span> tokens est. in this message</p>
+<button id="btnChat">Send</button>
+<button id="btnChatReset" class="secondary">Clear chat</button>
+
+<h2>4 · Outline / draft a chapter (Instructor)</h2>
+<label for="premise">Premise</label>
+<textarea id="premise" rows="3" placeholder="A smuggler trades memories at a night market..."></textarea>
+<div class="row">
+  <div><button id="btnOutline">Outline chapter</button></div>
+  <div><button id="btnDraft">Draft chapter</button></div>
+</div>
+
+<h2>Result</h2>
+<pre id="out">Nothing yet.</pre>
+
+<script>
+const $ = id => document.getElementById(id);
+const out = $("out");
+function show(v){ out.textContent = typeof v === "string" ? v : JSON.stringify(v, null, 2); }
+function estTokens(t){ return Math.max(0, Math.floor((t||"").length / 4)); }
+$("docText").addEventListener("input", () => { $("docTokens").textContent = estTokens($("docText").value); });
+
+async function call(path, payload, method){
+  const token = $("token").value.trim();
+  if(!token){ show("Paste VIDEO_ENGINE_TOKEN first."); return null; }
+  show("Working…");
+  const opts = {method: method || "POST", headers:{"Authorization":"Bearer "+token}};
+  if(payload){ opts.headers["Content-Type"]="application/json"; opts.body = JSON.stringify(payload); }
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(()=>({error:"non-JSON response"}));
+  show(data);
+  return data;
+}
+$("btnStatus").onclick = async () => {
+  const d = await call("/v1/novel/status", null, "GET");
+  if(d && d.ok){
+    const cols = (d.rag_collections||[]).map(c => `${c.collection} (${c.chunks} chunks, ${c.embedder})`).join("; ") || "none";
+    $("statusLine").textContent = `Backend ${d.backend} · model ${d.model} · collections: ${cols}`;
+  }
+};
+$("btnIndex").onclick = () => call("/v1/rag/index", {
+  collection: $("collection").value.trim(),
+  documents: [{id:"doc1", title:"Manuscript", text: $("docText").value}]
+});
+$("btnAsk").onclick = () => call("/v1/rag/ask", {
+  collection: $("collection").value.trim(), question: $("question").value.trim(),
+  top_k: parseInt($("topk").value || "4", 10)
+});
+// --- AI chat (Telegram /ai twin) ---
+const chatHistory = [];
+function chatBubble(who, text){
+  const div = document.createElement("div");
+  div.style.margin = ".4rem 0";
+  div.innerHTML = "<b>" + who + ":</b> ";
+  div.appendChild(document.createTextNode(text));
+  $("chatLog").appendChild(div);
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+}
+$("chatInput").addEventListener("input", () => {
+  $("chatTokens").textContent = estTokens($("chatInput").value);
+});
+$("chatInput").addEventListener("keydown", (e) => {
+  if(e.key === "Enter" && !e.shiftKey){ e.preventDefault(); $("btnChat").click(); }
+});
+$("btnChatReset").onclick = () => { chatHistory.length = 0; $("chatLog").innerHTML = ""; };
+$("btnChat").onclick = async () => {
+  const token = $("token").value.trim();
+  if(!token){ show("Paste VIDEO_ENGINE_TOKEN first."); return; }
+  const text = $("chatInput").value.trim();
+  if(!text){ return; }
+  chatBubble("You", text);
+  $("chatInput").value = ""; $("chatTokens").textContent = "0";
+  // Token-budget history (~4000 tokens) so long chats stay cheap.
+  const budget = 4000 * 4, kept = [];
+  let used = text.length;
+  for(let i = chatHistory.length - 1; i >= 0 && used <= budget; i--){
+    used += chatHistory[i].content.length; kept.unshift(chatHistory[i]);
+  }
+  const payload = {messages: [
+    {role:"system", content:"You are TG_TAG's assistant. Answer clearly and helpfully."},
+    ...kept, {role:"user", content:text}
+  ], top_k: parseInt($("topk").value || "4", 10)};
+  const coll = $("collection").value.trim();
+  if(coll){ payload.collection = coll; }
+  show("Thinking…");
+  const res = await fetch("/v1/ai/chat", {
+    method:"POST",
+    headers:{"Authorization":"Bearer "+token, "Content-Type":"application/json"},
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json().catch(()=>({error:"non-JSON response"}));
+  if(!res.ok || data.error){ show(data); chatBubble("AI", "Error: " + (data.error || res.status)); return; }
+  chatHistory.push({role:"user", content:text}, {role:"assistant", content:data.answer});
+  while(chatHistory.length > 40){ chatHistory.shift(); }
+  let reply = data.answer;
+  if(data.used_context){ reply += "  [grounded in " + (data.context_chunks||[]).length + " retrieved passages]"; }
+  if(data.follow_up_questions && data.follow_up_questions.length){
+    reply += "\nFollow-ups: " + data.follow_up_questions.join(" · ");
+  }
+  chatBubble("AI", reply);
+  show(data);
+};
+$("btnOutline").onclick = () => call("/v1/novel/outline", {
+  premise: $("premise").value.trim(), collection: $("collection").value.trim(),
+  top_k: parseInt($("topk").value || "4", 10)
+});
+$("btnDraft").onclick = () => call("/v1/novel/draft", {
+  premise: $("premise").value.trim(), collection: $("collection").value.trim(),
+  top_k: parseInt($("topk").value || "4", 10)
+});
+</script>
+</body>
+</html>

@@ -159,3 +159,38 @@ cd ~/tagvideo
 git pull --ff-only origin main
 sudo docker compose up -d --build
 ```
+
+## Novel AI (Instructor) + RAG endpoints
+
+`endpoint_ai.py` is the shared [Instructor](https://github.com/567-labs/instructor) engine
+(client, model, retries, token cap). On top of it, `novel_ai.py` holds novel-only
+schemas (`ChapterOutline`, `NovelDraft`, `RagAnswer`) and `ai_chat.py` holds the
+general `/ai` chat schema (`ChatReply`) — separate brains, one engine. Schemas are passed
+as `response_model=...`, so callers get native Python objects
+(`result.title`) instead of unparseable strings, with automatic re-prompting on
+validation failure. `rag_store.py` implements retrieval-augmented generation:
+documents are sentence-chunked (~900 chars, 150 overlap), embedded
+(sentence-transformers locally, pure-NumPy TF-IDF fallback), and only the top-k
+relevant chunks are sent to the model per request — never the whole manuscript.
+This keeps token cost low (~4 chars/token) and avoids lost-in-the-middle misses.
+
+All endpoints use the same `Authorization: Bearer $VIDEO_ENGINE_TOKEN` auth:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /v1/novel/status` | Backend/model + RAG collections |
+| `POST /v1/novel/extract` | Structured extraction demo (`{text}` → receipt schema) |
+| `POST /v1/novel/outline` | `{premise, collection?, top_k?}` → structured outline |
+| `POST /v1/novel/draft` | `{premise, outline?, collection?, top_k?}` → structured draft |
+| `POST /v1/rag/index` | `{collection, documents:[{id,title,text}]}` → chunk+embed+store |
+| `POST /v1/rag/search` | `{collection, query, top_k?}` → retrieved chunks only |
+| `POST /v1/rag/ask` | `{collection, question, top_k?}` → structured grounded answer |
+| `POST /v1/ai/chat` | `{messages, collection?, top_k?}` → structured general `/ai` reply (Telegram `/ai` + UI chat) |
+| `GET /ui` | Minimal browser UI for the above |
+
+Configuration (see `.env.example`): `ENDPOINT_BACKEND=openai|ollama`
+(legacy `NOVEL_BACKEND` still works), `ENDPOINT_MODEL` (legacy `NOVEL_MODEL`),
+`RAG_DIR`, `RAG_EMBEDDER=auto|local|tfidf`, `RAG_CHUNK_CHARS`.
+On EC2 the default backend can route through Ollama
+(`NOVEL_BACKEND=ollama`, `OLLAMA_OPENAI_URL`); elsewhere the OpenAI-compatible
+client (`OPENAI_API_KEY`/`OPENAI_API_BASE`) is used.

@@ -258,3 +258,274 @@ def download_job(job_id: str):
         return send_file(output, as_attachment=True, download_name=output.name)
     except (ValueError, FileNotFoundError):
         return jsonify({"error": "result not found"}), 404
+
+
+# ---------------------------------------------------------------------------
+# AI endpoints (Instructor structured outputs) + RAG
+#   endpoint_ai.py -> shared Instructor engine (client/model/retries/cap)
+#   ai_chat.py     -> general /ai chat (Telegram /ai + UI chat) ONLY
+#   novel_ai.py    -> novel drafting/outline/proofread/RAG-ask ONLY
+#   rag_store.py   -> chunk/embed/retrieve
+# ---------------------------------------------------------------------------
+def _novel_error(exc: Exception, status: int = 502):
+    return jsonify({"error": str(exc)[-1500:], "type": type(exc).__name__}), status
+
+
+def _rag_hits(collection: str, query: str, top_k: int) -> list[dict]:
+    from rag_store import RagCollection
+
+    coll = RagCollection(collection)
+    if not coll.load():
+        raise FileNotFoundError(f"RAG collection '{collection}' not found; index it first")
+    return coll.search(query, top_k=top_k)
+
+
+@app.get("/v1/novel/status")
+def novel_status():
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    import endpoint_ai
+    from rag_store import list_collections
+
+    return jsonify({
+        "ok": True,
+        "backend": endpoint_ai.backend(),
+        "model": endpoint_ai.MODEL,
+        "instructor": True,
+        "modules": {"engine": "endpoint_ai", "novel": "novel_ai", "ai_chat": "ai_chat"},
+        "rag_collections": list_collections(),
+    })
+
+
+@app.post("/v1/ai/chat")
+def ai_chat():
+    """General /ai chat (Telegram /ai + browser UI) as structured output.
+
+    Accepts OpenAI-style ``messages`` plus optional RAG grounding:
+    ``collection`` + ``top_k`` retrieve passages for the last user message
+    and inject them in the middle of the prompt (critical instructions and
+    the user's latest question stay first/last — lost-in-the-middle guard).
+    Returns a ChatReply: {answer, follow_up_questions, used_context}.
+    Implemented by ai_chat.py (general chat only — no novel logic).
+    """
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    payload = request.get_json(silent=True) or {}
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return jsonify({"error": "messages (non-empty list) is required"}), 400
+    # Safety-net token cap: ~4 chars/token, default 12k tokens of history.
+    max_chars = int(os.getenv("AI_CHAT_MAX_TOKENS", "12000")) * 4
+    cleaned: list[dict] = []
+    total = 0
+    for msg in messages[-40:]:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip()
+        content = str(msg.get("content") or "").strip()
+        if role not in {"system", "user", "assistant"} or not content:
+            continue
+        total += len(content)
+        if total > max_chars:
+            break
+        cleaned.append({"role": role, "content": content})
+    if not cleaned or cleaned[-1]["role"] != "user":
+        return jsonify({"error": "messages must end with a user message"}), 400
+    try:
+        import ai_chat as ai_chat_module
+
+        hits: list[dict] = []
+        collection = str(payload.get("collection") or "").strip()
+        if collection:
+            hits = _rag_hits(collection, cleaned[-1]["content"],
+                             int(payload.get("top_k") or 4))
+        if hits:
+            passages = "\n\n".join(
+                f"[{h.get('chunk_id')}] {h.get('text', '')}" for h in hits
+            )
+            cleaned.insert(
+                len(cleaned) - 1,
+                {"role": "system",
+                 "content": f"Relevant retrieved passages (use only if helpful):\n{passages}"},
+            )
+        result = ai_chat_module.chat_structured(
+            cleaned, model=payload.get("model") or None, used_context=bool(hits)
+        )
+        return jsonify({**result.model_dump(), "context_chunks": hits})
+    except FileNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except Exception as exc:  # noqa: BLE001
+        return _novel_error(exc)
+
+
+@app.post("/v1/novel/extract")
+def novel_extract():
+    """Instructor structured extraction (reference example: receipt schema)."""
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    payload = request.get_json(silent=True) or {}
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        return jsonify({"error": "text is required"}), 400
+    try:
+        import novel_ai
+
+        result = novel_ai.extract_receipt(text, model=payload.get("model") or None)
+        return jsonify(result.model_dump())
+    except Exception as exc:  # noqa: BLE001 - surface upstream/model errors clearly
+        return _novel_error(exc)
+
+
+@app.post("/v1/novel/outline")
+def novel_outline():
+    """Structured chapter outline; optionally RAG-grounded in a collection."""
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    payload = request.get_json(silent=True) or {}
+    premise = str(payload.get("premise") or "").strip()
+    if not premise:
+        return jsonify({"error": "premise is required"}), 400
+    try:
+        import novel_ai
+
+        hits: list[dict] = []
+        collection = str(payload.get("collection") or "").strip()
+        if collection:
+            hits = _rag_hits(collection, premise, int(payload.get("top_k") or 4))
+        result = novel_ai.outline_chapter(premise, context_chunks=hits,
+                                          model=payload.get("model") or None)
+        return jsonify({"outline": result.model_dump(), "context_chunks": hits})
+    except FileNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except Exception as exc:  # noqa: BLE001
+        return _novel_error(exc)
+
+
+@app.post("/v1/novel/draft")
+def novel_draft():
+    """Structured chapter draft (Instructor NovelDraft schema).
+
+    Accepts premise + optional beat outline (TG_TAG chapter_plan dict or a
+    ChapterOutline), chapter_number/assigned_title, word-range hints, a
+    word-count correction note, system_prompt, and RAG collection/top_k.
+    With ``mode="proofread"`` + ``draft`` dict, returns a proofread draft
+    in the same schema instead of generating fresh prose.
+    """
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    payload = request.get_json(silent=True) or {}
+    try:
+        import novel_ai
+
+        model = payload.get("model") or None
+        if str(payload.get("mode") or "").strip().lower() == "proofread":
+            draft_data = payload.get("draft")
+            if not isinstance(draft_data, dict):
+                return jsonify({"error": "proofread mode requires a draft dict"}), 400
+            draft_obj = novel_ai.NovelDraft(**draft_data)
+            result = novel_ai.proofread_chapter(
+                draft_obj,
+                min_words=payload.get("min_words"),
+                max_words=payload.get("max_words"),
+                model=model,
+            )
+            return jsonify({"draft": result.model_dump(), "context_chunks": []})
+
+        premise = str(payload.get("premise") or "").strip()
+        if not premise:
+            return jsonify({"error": "premise is required"}), 400
+        outline = payload.get("outline") if isinstance(payload.get("outline"), dict) else None
+        hits: list[dict] = []
+        collection = str(payload.get("collection") or "").strip()
+        if collection:
+            hits = _rag_hits(collection, premise, int(payload.get("top_k") or 4))
+        result = novel_ai.draft_chapter(
+            premise,
+            outline=outline,
+            context_chunks=hits,
+            model=model,
+            chapter_number=payload.get("chapter_number"),
+            assigned_title=payload.get("assigned_title") or None,
+            system_prompt=str(payload.get("system_prompt") or "") or None,
+            min_words=payload.get("min_words"),
+            max_words=payload.get("max_words"),
+            target_words=payload.get("target_words"),
+            correction=str(payload.get("correction") or "") or None,
+        )
+        return jsonify({"draft": result.model_dump(), "context_chunks": hits})
+    except FileNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except Exception as exc:  # noqa: BLE001
+        return _novel_error(exc)
+
+
+@app.post("/v1/rag/index")
+def rag_index():
+    """Index documents into a collection: chunk -> embed -> store vectors."""
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    payload = request.get_json(silent=True) or {}
+    collection = str(payload.get("collection") or "").strip()
+    documents = payload.get("documents")
+    if not collection:
+        return jsonify({"error": "collection is required"}), 400
+    if not isinstance(documents, list) or not documents:
+        return jsonify({"error": "documents (non-empty list) is required"}), 400
+    try:
+        from rag_store import RagCollection
+
+        info = RagCollection(collection).index_documents(documents)
+        return jsonify(info)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        return _novel_error(exc)
+
+
+@app.post("/v1/rag/search")
+def rag_search():
+    """Retrieve top-k chunks for a query without calling the LLM."""
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    payload = request.get_json(silent=True) or {}
+    collection = str(payload.get("collection") or "").strip()
+    query = str(payload.get("query") or "").strip()
+    if not collection or not query:
+        return jsonify({"error": "collection and query are required"}), 400
+    try:
+        hits = _rag_hits(collection, query, int(payload.get("top_k") or 4))
+        return jsonify({"collection": collection, "query": query, "hits": hits})
+    except FileNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except Exception as exc:  # noqa: BLE001
+        return _novel_error(exc)
+
+
+@app.post("/v1/rag/ask")
+def rag_ask():
+    """RAG answer: retrieve top-k chunks, then structured Instructor answer."""
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    payload = request.get_json(silent=True) or {}
+    collection = str(payload.get("collection") or "").strip()
+    question = str(payload.get("question") or payload.get("query") or "").strip()
+    if not collection or not question:
+        return jsonify({"error": "collection and question are required"}), 400
+    try:
+        import novel_ai
+
+        hits = _rag_hits(collection, question, int(payload.get("top_k") or 4))
+        result = novel_ai.answer_from_rag(question, hits, model=payload.get("model") or None)
+        return jsonify({"answer": result.model_dump(), "hits": hits})
+    except FileNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except Exception as exc:  # noqa: BLE001
+        return _novel_error(exc)
+
+
+@app.get("/ui")
+def novel_ui():
+    """Minimal browser UI for the novel/RAG endpoints (token kept server-side
+    via the page's own fetch is not possible without exposing it, so the UI
+    asks the operator to paste the token once and stores it in sessionStorage)."""
+    return send_file(Path(__file__).resolve().parent / "novel_ui.html")
