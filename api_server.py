@@ -79,7 +79,9 @@ def run_job(job_id: str) -> None:
         # A 4K Bible render can contain many independently encoded visual
         # segments followed by serial crossfades. Let it run to completion;
         # the generic timeout remains enabled for other operations.
-        if spec.get("options", {}).get("bible_mode"):
+        # Remotion story/character renders are likewise long-running (minutes
+        # per scene on CPU); a hard job timeout would kill them mid-render.
+        if spec.get("options", {}).get("bible_mode") or spec.get("operation") in {"story", "character"}:
             job_timeout = 0
         run_options = {
             "capture_output": True,
@@ -189,8 +191,8 @@ def create_job():
     if not authorized():
         return jsonify({"error": "unauthorized"}), 401
     operation = (request.form.get("operation") or "").strip().lower()
-    if operation not in {"render", "subtitle", "burn_subtitle", "upscale", "edit", "enhance", "join"}:
-        return jsonify({"error": "operation must be render, subtitle, burn_subtitle, upscale, edit, enhance, or join"}), 400
+    if operation not in {"render", "subtitle", "burn_subtitle", "upscale", "edit", "enhance", "join", "story", "character", "story_cues"}:
+        return jsonify({"error": "operation must be render, subtitle, burn_subtitle, upscale, edit, enhance, join, story, character, or story_cues"}), 400
     job_id = uuid.uuid4().hex
     directory = ROOT / job_id
     directory.mkdir(parents=True)
@@ -202,7 +204,7 @@ def create_job():
         destination = directory / safe_name
         uploaded.save(destination)
         saved[field] = safe_name
-    if "input" not in saved and operation not in {"render", "join"}:
+    if "input" not in saved and operation not in {"render", "join", "story", "character", "story_cues"}:
         shutil.rmtree(directory, ignore_errors=True)
         return jsonify({"error": "an input file is required"}), 400
     if operation == "burn_subtitle" and (
@@ -211,6 +213,35 @@ def create_job():
         shutil.rmtree(directory, ignore_errors=True)
         return jsonify({"error": "burn_subtitle requires a captions ASS file"}), 400
     options = json.loads(request.form.get("options") or "{}")
+    if operation == "story":
+        # TG_TAG plans on Heroku (LLM + vision + TTS) and sends the finished
+        # plan here; EC2 only renders. Require master audio + the plan JSON.
+        if "audio" not in saved:
+            shutil.rmtree(directory, ignore_errors=True)
+            return jsonify({"error": "story requires a master audio file (field: audio)"}), 400
+        if not isinstance(options.get("plan"), dict) or not options["plan"].get("scenes"):
+            shutil.rmtree(directory, ignore_errors=True)
+            return jsonify({"error": "story requires options.plan with scenes (planned by TG_TAG)"}), 400
+        image_fields = [f for f in saved if f.startswith("image")]
+        if not image_fields:
+            shutil.rmtree(directory, ignore_errors=True)
+            return jsonify({"error": "story requires at least one image file (fields: image0, image1, ...)"}), 400
+        # Logical image names ride in options so filenames cannot collide.
+        names = options.get("image_names") or []
+        if not isinstance(names, list) or len(names) != len(image_fields):
+            shutil.rmtree(directory, ignore_errors=True)
+            return jsonify({"error": "story requires options.image_names matching the uploaded images"}), 400
+        options["image_files"] = {str(n): saved[f] for f, n in zip(sorted(image_fields), names)}
+    if operation == "character":
+        if "audio" not in saved:
+            shutil.rmtree(directory, ignore_errors=True)
+            return jsonify({"error": "character requires a master audio file (field: audio)"}), 400
+        if not isinstance(options.get("plan"), dict) or not options["plan"].get("beats"):
+            shutil.rmtree(directory, ignore_errors=True)
+            return jsonify({"error": "character requires options.plan with beats (planned by TG_TAG)"}), 400
+    if operation == "story_cues" and "audio" not in saved:
+        shutil.rmtree(directory, ignore_errors=True)
+        return jsonify({"error": "story_cues requires an audio file (field: audio)"}), 400
     if operation == "render":
         media = [
             name for field, name in saved.items()

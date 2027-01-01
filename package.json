@@ -1,0 +1,17 @@
+{
+  "name": "tg-tag-heroku-runtime",
+  "private": true,
+  "engines": {
+    "node": "22.x"
+  },
+  "dependencies": {
+    "@remotion/bundler": "^4.0.550",
+    "@remotion/renderer": "^4.0.550",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "remotion": "^4.0.550"
+  },
+  "scripts": {
+    "render:test": "node remotion/render.mjs"
+  }
+}

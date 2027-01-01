@@ -41,6 +41,12 @@ from visual_matcher import (
 )
 from video_dimensions import get_dimensions_for_aspect, probe_media_dimensions
 
+# /story + /manim engines live here on EC2 (Remotion/Node/Whisper are too
+# heavy for TG_TAG's Heroku dyno). TG_TAG sends finished plans; these
+# modules only render them.
+from story_video import CANVASES, CanvasSpec, detect_canvas, render_story_from_plan, transcribe_story_cues
+from remotion_video import render_with_remotion
+
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 BIBLE_STILL_HOLD_SECONDS = 8.0
 AI_DIRECTOR_LAYOUTS = {"full_bleed", "inset_blur", "split_detail"}
@@ -1134,6 +1140,99 @@ def join_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
     return output
 
 
+def _canvas_from_options(options: dict) -> CanvasSpec:
+    canvas_name = str(options.get("canvas") or "").strip()
+    if canvas_name and canvas_name.lower() in CANVASES:
+        return CANVASES[canvas_name.lower()]
+    if canvas_name:
+        return detect_canvas(canvas_name)
+    width = int(options.get("width") or 1080)
+    height = int(options.get("height") or 1920)
+    return CanvasSpec(f"{width}:{height}", width, height)
+
+
+def story_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
+    """Render a TG_TAG-planned story (Remotion StoryVideo) on EC2."""
+    audio_name = files.get("audio")
+    if not audio_name:
+        raise RuntimeError("story requires a master audio file")
+    plan = options.get("plan") or {}
+    if not plan.get("scenes"):
+        raise RuntimeError("story requires a plan with scenes")
+    image_files = options.get("image_files") or {}
+    images = {
+        str(name): str(job_dir / str(fname))
+        for name, fname in image_files.items()
+        if (job_dir / str(fname)).is_file()
+    }
+    if not images:
+        raise RuntimeError("story requires at least one uploaded image")
+    timed_lines = [
+        {
+            "speaker": str(line.get("speaker", "Narrator")),
+            "text": str(line.get("text", "")),
+            "start": float(line.get("start", 0.0)),
+            "end": float(line.get("end", 0.0)),
+        }
+        for line in (options.get("timed_lines") or [])
+        if isinstance(line, dict)
+    ]
+    canvas = _canvas_from_options(options)
+    output = job_dir / "story_video.mp4"
+    result = render_story_from_plan(
+        images=images,
+        audio_path=str(job_dir / audio_name),
+        output_path=str(output),
+        plan=plan,
+        timed_lines=timed_lines,
+        canvas=canvas,
+        caption_mode=str(options.get("caption_mode") or "none"),
+        timeout=int(options.get("timeout") or 1800),
+    )
+    report_progress(100, "Story rendered")
+    return Path(result.video_path)
+
+
+def character_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
+    """Render a TG_TAG-planned single-character video (Remotion CharacterVideo)."""
+    audio_name = files.get("audio")
+    if not audio_name:
+        raise RuntimeError("character requires a master audio file")
+    plan = options.get("plan") or {}
+    if not plan.get("beats"):
+        raise RuntimeError("character requires a plan with beats")
+    canvas = _canvas_from_options(options)
+    image_name = files.get("image") or files.get("character")
+    image_path = str(job_dir / image_name) if image_name and (job_dir / image_name).is_file() else None
+    audio_path = str(job_dir / audio_name)
+    duration = probe_media_duration(audio_path)
+    cues = [
+        (float(c.get("start", 0.0)), float(c.get("end", 0.0)), str(c.get("text", "")))
+        for c in (options.get("cues") or [])
+        if isinstance(c, dict)
+    ]
+    output = job_dir / "character_video.mp4"
+    render_with_remotion(
+        image_path=image_path, audio_path=audio_path, output_path=str(output),
+        width=int(canvas.width), height=int(canvas.height), duration=duration,
+        cues=cues, plan=plan, timeout=int(options.get("timeout") or 1800),
+    )
+    report_progress(100, "Character video rendered")
+    return output
+
+
+def story_cues_job(job_dir: Path, files: dict[str, str], options: dict) -> Path:
+    """Whisper-transcribe uploaded audio; TG_TAG plans scenes from the cues."""
+    audio_name = files.get("audio")
+    if not audio_name:
+        raise RuntimeError("story_cues requires an audio file")
+    cues = transcribe_story_cues(str(job_dir / audio_name))
+    output = job_dir / "story_cues.json"
+    output.write_text(json.dumps({"cues": cues}), encoding="utf-8")
+    report_progress(100, "Whisper cues ready")
+    return output
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--spec", required=True)
@@ -1156,6 +1255,12 @@ def main() -> None:
         output = enhance_job(job_dir, spec["files"], spec.get("options") or {})
     elif operation == "join":
         output = join_job(job_dir, spec["files"], spec.get("options") or {})
+    elif operation == "story":
+        output = story_job(job_dir, spec["files"], spec.get("options") or {})
+    elif operation == "character":
+        output = character_job(job_dir, spec["files"], spec.get("options") or {})
+    elif operation == "story_cues":
+        output = story_cues_job(job_dir, spec["files"], spec.get("options") or {})
     else:
         raise RuntimeError(f"Unsupported operation: {operation}")
     print(json.dumps({"output": output.name}))

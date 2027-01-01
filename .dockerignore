@@ -9,6 +9,8 @@ model_cache/
 downloads/
 jobs/
 http_jobs/
+node_modules/
+remotion/out/
 
 # Python and test artifacts
 __pycache__/

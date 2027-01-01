@@ -25,5 +25,11 @@ sentence-transformers>=3.0,<6
 librosa>=0.10
 shazamio>=0.8
 
+# /manim fallback engine (diagram-style scenes). Remotion is the primary
+# renderer for /story + /manim; Manim lives here on EC2, NOT on TG_TAG's
+# Heroku dyno (slug size / RAM / ephemeral disk). System cairo/pango libs
+# are installed in the Dockerfile.
+manim>=0.19
+
 # Novel RAG (rag_store.py): chunk -> embed (sentence-transformers/torch
 # above, TF-IDF fallback needs only numpy) -> retrieve top-k per query.

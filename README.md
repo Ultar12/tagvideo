@@ -24,6 +24,41 @@ VIDEO_ENGINE_TOKEN=the-value-from-tagvideo-.env
 
 The authenticated `POST /v1/jobs` endpoint accepts `operation=join` for video clips, `operation=render` for image/video sequences, `operation=subtitle` for remote transcription plus subtitle burn-in, and `operation=burn_subtitle` to burn a Heroku-generated `.ass` captions file without running Whisper on tagvideo. TG_TAG's `/subtitle` command transcribes on Heroku, then sends the source video and ASS captions to tagvideo for rendering. TG_TAG exposes video joining through `/edit`: use `/edit t` for 2160x3840 4K TikTok portrait or `/edit yt` for 3840x2160 4K YouTube landscape; bare `/edit` keeps the first clip's aspect ratio. Send 2 or more clips in order, optionally upload a music or voiceover track, then send `/done` for sharp action cuts or `/done story` for documentary pacing. Add `t`, `yt`, `tts`, or `mute` to `/done` as needed. Spoken audio is transcribed remotely with cached Whisper tiny word timestamps and burned in as crisp white, outlined PNG captions along the bottom of the video. `/done mute` produces a silent video but still transcribes the original clip audio and burns in the subtitles. The finished video is returned to the Telegram chat.
 
+## Story / character rendering for TG_TAG (`/story`, `/manim`)
+
+TG_TAG on Heroku stays lightweight: it collects prompt/script/images/audio,
+voices TTS, studies images with a vision LLM and plans dialogue/scenes/beats.
+All heavy work — Whisper and Remotion rendering — runs **here on EC2**,
+because Heroku dynos have a small slug/RAM and an ephemeral disk wiped on
+restart (Chrome Headless Shell, Manim and Whisper models cannot live there).
+
+New `POST /v1/jobs` operations (same Bearer auth):
+
+- `operation=story_cues` — multipart field `audio`. Returns `story_cues.json`
+  (`{"cues": [{"start","end","text"}, ...]}`); TG_TAG plans scenes from the cues.
+- `operation=story` — fields `audio` + `image0`, `image1`, … and options
+  `{plan: {scenes: [...]}, timed_lines: [...], canvas: "9:16"|"16:9"|..., image_names: [...matching the images...], caption_mode: "none"}`.
+  `image_names` are the logical names (`background`, `police_talk`, …) so
+  filenames cannot collide. Renders the Remotion `StoryVideo` composition.
+- `operation=character` — fields `audio` + optional `image`, options
+  `{plan: {beats: [...]}, cues: [...], canvas/width/height}`. Renders the
+  Remotion `CharacterVideo` composition (single-character `/manim`).
+
+`story`/`character` jobs are exempt from `VIDEO_JOB_TIMEOUT` (CPU Remotion
+renders take minutes). The Docker image now installs Node 22, runs
+`npm install` for the copied Remotion deps, runs `npx remotion browser
+ensure`, and includes the Manim fallback (`pip manim` + cairo/pango libs).
+Redeploy after pulling:
+
+```bash
+cd ~/tagvideo
+git pull
+docker compose up -d --build
+```
+
+The first story/character render downloads Chrome Headless Shell once
+(~150 MB) inside the container and reuses it on later renders/restarts.
+
 ## Bible image study and timing
 
 Bible photo changes are guided by the supplied voiceover visual matches, then
