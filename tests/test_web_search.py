@@ -207,3 +207,40 @@ def test_live_search_enriches_snippets_from_extracted_pages(monkeypatch):
     assert "Live score:" in results[0]["snippet"]
     assert "Bournemouth 1-0 Aston Villa" in results[0]["snippet"]
     assert "score line" in web_search.SEARCH_CONTEXT_RULES
+
+
+def test_current_football_update_is_sports_live():
+    # Regression: no score/match/live word -> used to skip live treatment.
+    q = "What's the current football update for AS Roma and Frosinone"
+    assert web_search._is_sports_live_query(q)
+    assert web_search._is_live_query(q)
+    assert "Current time:" in web_search.format_search_context(
+        [{"title": "T", "url": "https://example.com", "snippet": "S."}], query=q
+    )
+
+
+def test_ai_chat_answers_live_fixture_without_model(monkeypatch):
+    """A known live fixture is answered from ESPN, model never called."""
+    fixture = {
+        "homeTeam": {"name": "AFC Bournemouth", "shortName": "Bournemouth"},
+        "awayTeam": {"name": "Aston Villa", "shortName": "Aston Villa"},
+        "score": {"fullTime": {"home": 1, "away": 0}, "halfTime": {"home": None, "away": None}},
+        "status": "LIVE", "minute": "58'", "competition": {"name": "English Premier League"},
+        "utcDate": "2027-01-02T17:30:00Z", "venue": "Vitality Stadium", "goalEvents": [],
+    }
+    monkeypatch.setattr(web_search, "sports_fixture_context", lambda prompt, history=None: fixture)
+
+    def boom(messages, model=None, used_context=False):  # pragma: no cover
+        raise AssertionError("model must not be called for a known fixture")
+
+    monkeypatch.setattr(ai_chat_module, "chat_structured", boom)
+    client = api_server.app.test_client()
+    resp = client.post("/v1/ai/chat", json={
+        "messages": [{"role": "user", "content": "Wats d currently live score between Bournemouth and Aston villa"}],
+        "search": True,
+    }, headers=HEADERS)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert "Bournemouth 1–0 Aston Villa" in body["answer"]
+    assert "has not started" not in body["answer"]
+    assert body["web_results"][0]["url"] == "espn-scoreboard"

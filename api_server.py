@@ -485,7 +485,25 @@ def ai_chat():
             try:
                 import web_search as _web_search
 
-                if _web_search.should_search(
+                # Structured ground truth first: for a live-score question
+                # naming both teams, ESPN's scoreboard (football_scores.py)
+                # beats every web preview snippet, which only says
+                # "scheduled for 5:30 PM today" even mid-match.
+                _fixture = None
+                try:
+                    _fixture = _web_search.sports_fixture_context(
+                        cleaned[-1]["content"],
+                        [
+                            {"role": m.get("role"), "content": m.get("content")}
+                            for m in cleaned[:-1]
+                            if m.get("role") in {"user", "assistant"}
+                        ],
+                    )
+                except Exception:  # noqa: BLE001 - fixture lookup is best-effort
+                    _fixture = None
+                if _fixture is not None:
+                    web_results = [_web_search.fixture_result(_fixture)]
+                elif _web_search.should_search(
                     cleaned[-1]["content"], explicit=search_explicit
                 ):
                     # TG_TAG may forward its own Tavily key per-request
@@ -516,6 +534,31 @@ def ai_chat():
                 {"role": "system",
                  "content": f"{context_text}\n\n{_web_search.SEARCH_CONTEXT_RULES}"},
             )
+        # Deterministic short-circuit: a known fixture's score/status is a
+        # fact, not something to ask a model to paraphrase from previews.
+        # Answer directly and skip the model call entirely.
+        try:
+            import football_scores as _football_scores
+
+            _direct = locals().get("_fixture") if search_explicit is not False else None
+        except Exception:  # noqa: BLE001 - lookup must never break chat
+            _direct = None
+        if _direct is not None:
+            _direct_answer = _football_scores.format_fixture_answer(_direct)
+            result = ai_chat_module.ChatReply(answer=_direct_answer, used_context=True)
+            try:
+                import web_search as _ws_strip
+
+                result.answer = _ws_strip.strip_citation_markers(result.answer or "")
+            except Exception:  # noqa: BLE001
+                pass
+            if memory_key:
+                chat_memory.remember_turn(
+                    memory_key, cleaned[-1]["content"], result.answer
+                )
+            return jsonify({**result.model_dump(), "context_chunks": hits,
+                            "web_results": web_results,
+                            "memory_key": memory_key or None})
         result = ai_chat_module.chat_structured(
             cleaned, model=payload.get("model") or None,
             used_context=bool(hits or web_results),
