@@ -177,10 +177,33 @@ def test_search_appends_today_date_and_drops_stale(monkeypatch):
         results = web_search.search_web(
             "Wats d currently live score between Bournemouth and Aston villa"
         )
-    sent = post.call_args.kwargs["json"]
+    sent = post.call_args_list[0].kwargs["json"]
     assert web_search.today_label() in sent["query"]
     assert sent["search_depth"] == "advanced"
     urls = [r["url"] for r in results]
     assert "https://example.com/old" not in urls
     assert urls[0] == "https://example.com/live"
     assert results[0]["published_date"] == "Sat, 02 Jan 2027 17:00:00 GMT"
+
+
+def test_live_search_enriches_snippets_from_extracted_pages(monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
+    web_search._reset_cache_for_tests()
+    fake = Mock()
+    fake.raise_for_status = Mock()
+    fake.json = Mock(return_value={"results": [
+        {"title": "Bournemouth vs Aston Villa LIVE! Premier League score updates",
+         "url": "https://example.com/live-blog",
+         "content": "Bournemouth vs Aston Villa scheduled for 5:30 PM today.",
+         "published_date": "Sat, 02 Jan 2027 16:00:00 GMT"},
+    ]})
+    pages = {"https://example.com/live-blog": "Half Time: Bournemouth 1-0 Aston Villa - Live on Sky"}
+    with patch("web_search.requests.post", return_value=fake), patch.object(
+        web_search, "_extract_tavily_pages", return_value=pages
+    ):
+        results = web_search.search_web(
+            "Wats d currently live score between Bournemouth and Aston villa"
+        )
+    assert "Live score:" in results[0]["snippet"]
+    assert "Bournemouth 1-0 Aston Villa" in results[0]["snippet"]
+    assert "score line" in web_search.SEARCH_CONTEXT_RULES

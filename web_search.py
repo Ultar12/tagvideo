@@ -26,6 +26,10 @@ up — per the Tavily agent-setup skill (Path E: REST API).
 Set ``WEB_SEARCH_ENABLED=0`` to turn live search off entirely, or
 ``WEB_SEARCH_PROVIDER=off``. Results are cached in-process for
 ``WEB_SEARCH_CACHE_SECONDS`` (default 300) so repeated questions are free.
+For live-event questions the top result pages are also extracted
+(Tavily ``/extract``) and score-shaped lines pulled out, because
+search *snippets* for a live match are pre-match previews that never
+contain the current score — only the live-blog page itself does.
 
 Every provider degrades to ``[]`` on failure — search must never break chat.
 """
@@ -144,12 +148,37 @@ def _is_freshness_query(query: str) -> bool:
     return any(hint in text for hint in _FRESHNESS_HINTS)
 
 
-def _is_live_query(query: str) -> bool:
-    """True for live/current event questions (live score, match today...)."""
+def _is_sports_live_query(query: str) -> bool:
+    """True for live/current sports questions (live score, match today...)."""
     text = f" {(query or '').lower()} "
     if not any(word in text for word in _LIVE_WORDS):
         return False
     return any(word in text for word in _LIVE_NOW_WORDS)
+
+
+# Real-time data/event questions beyond sports: prices, weather,
+# breaking news, traffic, air quality, flight status, election
+# results, etc. Their snippets are just as often stale previews, so
+# they get the same extract-the-page treatment as live scores.
+_REALTIME_HINTS = (
+    "price", "weather", "temperature", "forecast", "rain", "storm",
+    "exchange rate", "stock", "share price", "crypto", "bitcoin",
+    "breaking", "happening now", "right now", "traffic", "flight",
+    "air quality", "pollution", "earthquake", "election result",
+    "who is winning", "latest news", "news today", "happened today",
+    "what happened", "update on", "live updates", "real-time",
+    "realtime", "currently", "tonight", "today",
+)
+
+
+def _is_live_query(query: str) -> bool:
+    """True for real-time questions: live sports OR any freshness
+    question about a changing value/event (price, weather, breaking
+    news...). These need the live page extracted, not just snippets."""
+    if _is_sports_live_query(query):
+        return True
+    text = f" {(query or '').lower()} "
+    return any(hint in text for hint in _REALTIME_HINTS)
 
 
 def _parse_published_date(value: Any) -> _date | None:
@@ -425,7 +454,7 @@ def _search_tavily(query: str, count: int, *, api_key: str | None = None) -> lis
         resp.raise_for_status()
     data = resp.json() if isinstance(resp.json(), dict) else {}
     items = [item for item in (data.get("results") or []) if isinstance(item, dict)]
-    if live:
+    if _is_sports_live_query(query):
         # A live score must never be answered from an old meeting page:
         # drop results positively dated more than 3 days ago (dated in
         # the published_date field or in the title, e.g. 07.02.2026).
@@ -440,13 +469,210 @@ def _search_tavily(query: str, count: int, *, api_key: str | None = None) -> lis
         # (stable sort). This stops a February result that happens to
         # rank first from outranking today's live page.
         items.sort(key=lambda item: _result_sort_date(item) or _date.min, reverse=True)
-    return [
+    results = [
         _result(
             item.get("title"), item.get("url"), item.get("content"),
             published_date=_result_date_label(item),
         )
         for item in items
     ]
+    if live and results and os.getenv("WEB_SEARCH_LIVE_EXTRACT", "1").strip().lower() not in {"0", "false", "no", "off"}:
+        # Search snippets for real-time questions are previews or
+        # stale pages ("scheduled for 5:30 PM...", yesterday's price)
+        # — the current value only exists on the live page itself.
+        # Extract the top pages and prepend the current-value lines
+        # (score lines for sports, live-data lines otherwise) so the
+        # model answers with today's data instead of a preview.
+        pages = _extract_tavily_pages(
+            _live_extract_urls(results), api_key=key
+        )
+        sports = _is_sports_live_query(query)
+        for result in results:
+            raw = pages.get(result["url"]) or ""
+            if not raw:
+                continue
+            lines = _score_lines(raw) if sports else _live_data_lines(raw)
+            if lines:
+                prefix = ("Live score: " if sports else "Live update: ") + "; ".join(lines)
+                result["snippet"] = (prefix + " " + result["snippet"])[:_MAX_SNIPPET_CHARS]
+    return results
+
+
+_JUNK_SCORE_HINTS = (
+    "previous games", "standings", "matchup odds", "svg", "xmlns",
+    "http", "www.", ".com/", ".co.uk/", "pts", "12/26", "12/19",
+    "tot (a)", "cov (h)", "liv (a)", "ars (a)", "vtp (h)",
+)
+
+
+def _score_lines(text: str, *, limit: int = 4) -> list[str]:
+    """Pull real match-score lines out of an extracted live page.
+
+    Works line-by-line on the raw page (headings repeat the score:
+    "Half Time: Bournemouth 1-0 Aston Villa"). A line qualifies only
+    if it is short enough to be a heading/score line, contains a
+    ``1-0`` style score, and has no junk markers (sidebar widgets
+    like "PREVIOUS GAMES BOU ... L 1-0", SVG/URL noise, league
+    records like "7-5-6, 26 PTS"). W-D-L record triples are cut.
+    """
+    lines: list[str] = []
+    seen: set[str] = set()
+    for raw_line in str(text or "").splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip(" #-*|>")
+        if not line or len(line) > 160:
+            continue
+        if not re.search(r"\b\d{1,2}\s*-\s*\d{1,2}\b", line):
+            continue
+        lowered = line.lower()
+        if any(hint in lowered for hint in _JUNK_SCORE_HINTS):
+            continue
+        record = re.search(r"\b\d{1,2}\s*-\s*\d{1,2}\s*-\s*\d{1,2}\b", line)
+        if record:
+            line = line[record.end():].strip(" #-*|,")
+            if not re.search(r"\b\d{1,2}\s*-\s*\d{1,2}\b", line):
+                continue
+        key = line.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(line)
+        if len(lines) >= limit:
+            break
+    if lines:
+        return lines
+    # Fallback: page text may be one flattened blob (no line breaks).
+    # Accept only short windows that look like a heading, i.e. the
+    # score sits between two team-like words and no junk is present.
+    cleaned = _clean(text)
+    for match in re.finditer(r"\b\d{1,2}\s*-\s*\d{1,2}\b", cleaned):
+        before = cleaned[max(0, match.start() - 4):match.start()]
+        after = cleaned[match.end():match.end() + 4]
+        if re.search(r"-\s*$", before) or re.match(r"\s*-\s*\d", after):
+            continue
+        start = max(0, match.start() - 45)
+        end = min(len(cleaned), match.end() + 45)
+        window = cleaned[start:end].strip(" #-*|")
+        lowered = window.lower()
+        if any(hint in lowered for hint in _JUNK_SCORE_HINTS):
+            continue
+        if len(window.split()) > 14:
+            continue
+        record = re.search(r"\b\d{1,2}\s*-\s*\d{1,2}\s*-\s*\d{1,2}\b", window)
+        if record:
+            continue
+        key = window.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(window)
+        if len(lines) >= limit:
+            break
+    return lines
+
+
+_LIVE_DATA_MARKERS = (
+    "updated", "last updated", "as of", "current", "now:", "live",
+    "breaking", "just in", "latest", "per unit", "per liter",
+    "per litre", "°c", "°f", "humidity", "wind", "pressure",
+    "rainfall", "air quality", "aqi", "traffic", "delayed",
+    "cancelled", "canceled", "rescheduled", "goal!", "full time",
+    "half time", "halftime",
+)
+
+
+def _live_data_lines(text: str, *, limit: int = 3) -> list[str]:
+    """Pull current-value lines out of an extracted real-time page.
+
+    For non-sports real-time questions (price, weather, breaking
+    news...): short heading/first lines that carry a current marker
+    or a number with a unit/currency. Widget/SVG/URL junk is dropped
+    the same way as in ``_score_lines``.
+    """
+    lines: list[str] = []
+    seen: set[str] = set()
+    for raw_line in str(text or "").splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip(" #-*|>")
+        if not line or len(line) > 180:
+            continue
+        lowered = line.lower()
+        if any(hint in lowered for hint in _JUNK_SCORE_HINTS):
+            continue
+        has_marker = any(m in lowered for m in _LIVE_DATA_MARKERS)
+        has_value = bool(re.search(r"[$£€₦¥]|\b\d[\d,]*\.?\d*\s*(%|°c|°f|km/h|mph|mb|hpa|aqi|usd|ngn|gbp|eur)\b", lowered))
+        if not (has_marker or has_value):
+            continue
+        if not re.search(r"\d", line):
+            continue
+        key = line.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(line)
+        if len(lines) >= limit:
+            break
+    return lines
+
+
+def _live_extract_urls(results: list[dict[str, str]], *, limit: int = 3) -> list[str]:
+    """Pick extract targets: live-blog pages first, then the rest.
+
+    Score pages (ESPN/FOX/Sofascore) render the score with JS and
+    extract as previews/widgets; live blogs (Sky/BBC/Independent/
+    Marca...) carry the score in plain heading text. So any URL or
+    title mentioning live-blog/live updates goes first.
+    """
+    def _rank(result: dict[str, str]) -> int:
+        haystack = f"{result.get('url','')} {result.get('title','')}".lower()
+        if "live-blog" in haystack or "liveblog" in haystack:
+            return 0
+        if "live" in haystack and ("update" in haystack or "blog" in haystack):
+            return 1
+        if "live" in haystack:
+            return 2
+        return 3
+
+    ordered = sorted(results, key=_rank)
+    return [r["url"] for r in ordered if r.get("url")][:limit]
+
+
+def _extract_tavily_pages(
+    urls: list[str], *, api_key: str | None = None, timeout: Any = None
+) -> dict[str, str]:
+    """Fetch full page text for ``urls`` via Tavily /extract.
+
+    Returns ``{url: raw_text}``. Keyed calls reuse the caller's key;
+    keyless calls send the keyless header, mirroring ``_search_tavily``.
+    Any failure returns ``{}`` — extraction must never break search.
+    """
+    wanted = [u for u in urls if u][:3]
+    if not wanted or os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower() == "duckduckgo":
+        return {}
+    key = (api_key or "").strip() or os.getenv("TAVILY_API_KEY", "").strip()
+    payload: dict[str, Any] = {
+        "urls": wanted,
+        "extract_depth": "advanced",
+        "include_images": False,
+    }
+    headers: dict[str, str] = {}
+    if key:
+        payload["api_key"] = key
+    else:
+        headers["X-Tavily-Access-Mode"] = "keyless"
+    try:
+        resp = requests.post(
+            "https://api.tavily.com/extract", json=payload, headers=headers,
+            timeout=timeout or _TIMEOUT,
+        )
+        resp.raise_for_status()
+        data = resp.json() if isinstance(resp.json(), dict) else {}
+    except Exception as exc:  # noqa: BLE001 - extraction is best-effort
+        logger.debug("Live page extract failed: %s", str(exc)[:160])
+        return {}
+    pages: dict[str, str] = {}
+    for item in data.get("results") or []:
+        if isinstance(item, dict) and item.get("url"):
+            pages[str(item["url"])] = str(item.get("raw_content") or "")
+    return pages
 
 
 def _search_duckduckgo(query: str, count: int) -> list[dict[str, str]]:
@@ -568,6 +794,21 @@ def search_web(query: str, *, count: int | None = None, tavily_api_key: str | No
         if hit and hit[0] > time.time():
             return list(hit[1])
     results, provider_used = _run_chain(cleaned, n, tavily_api_key=tavily_api_key)
+    if results and provider_used == "duckduckgo" and _is_live_query(cleaned):
+        # DuckDuckGo snippets are also previews; enrich them from the
+        # live pages too (keyless Tavily extract, best-effort).
+        pages = _extract_tavily_pages(
+            _live_extract_urls(results), api_key=tavily_api_key
+        )
+        sports = _is_sports_live_query(cleaned)
+        for result in results:
+            raw = pages.get(result["url"]) or ""
+            if not raw:
+                continue
+            lines = _score_lines(raw) if sports else _live_data_lines(raw)
+            if lines:
+                prefix = ("Live score: " if sports else "Live update: ") + "; ".join(lines)
+                result["snippet"] = (prefix + " " + result["snippet"])[:_MAX_SNIPPET_CHARS]
     if provider_used:
         logger.info("Web search via %s for %r (%d results).", provider_used, cleaned[:80], len(results))
     if ttl > 0 and results:
@@ -612,7 +853,16 @@ SEARCH_CONTEXT_RULES = (
     "result. For a live or today's event (score, match, news), answer "
     "with today's event and score; do not say there is no live event "
     "just because older meetings also appear, and never present an "
-    "older meeting's result as the current one."
+    "older meeting's result as the current one. "
+    "For a live score question, if any result contains a score line "
+    "(for example 'Live score: ... 1-0 ...' or a halftime/full-time "
+    "score), answer with that score and the teams; never say the "
+    "match has not started or is only scheduled when a score line "
+    "for today's match is present. "
+    "The same applies to any real-time question (price, weather, "
+    "news, traffic, results): if a result starts with 'Live update:' "
+    "or 'Live score:', that is the current value — use it, and never "
+    "present a preview, schedule, or older page as the current state."
 )
 
 
