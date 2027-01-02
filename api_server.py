@@ -323,6 +323,16 @@ def novel_status():
         "backend": endpoint_ai.backend(),
         "model": endpoint_ai.MODEL,
         "instructor": True,
+        "sampling": {
+            "temperature": endpoint_ai.TEMPERATURE,
+            "creative_temperature": endpoint_ai.CREATIVE_TEMPERATURE,
+            "top_p": endpoint_ai.TOP_P,
+            "top_k": endpoint_ai.TOP_K,
+            "frequency_penalty": endpoint_ai.FREQUENCY_PENALTY,
+            "presence_penalty": endpoint_ai.PRESENCE_PENALTY,
+            "validate_passes": endpoint_ai.VALIDATE_PASSES,
+            "grounding_native_gemini": endpoint_ai.GROUNDING_ENABLED,
+        },
         "modules": {"engine": "endpoint_ai", "novel": "novel_ai", "ai_chat": "ai_chat"},
         "rag_collections": list_collections(),
     })

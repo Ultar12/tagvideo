@@ -127,8 +127,14 @@ def outline_chapter(premise: str, context_chunks: list[dict] | None = None,
     )
     if context:
         prompt += f"\nRelevant manuscript passages (RAG context):\n{context}\n"
-    prompt += "\nReturn a structured chapter outline."
-    return create_structured(ChapterOutline, [{"role": "user", "content": prompt}], model=model)
+    prompt += (
+        "\nStay inside the supplied premise/canon; do not invent unrelated "
+        "mysteries or rules. Return a structured chapter outline."
+    )
+    return create_structured(
+        ChapterOutline, [{"role": "user", "content": prompt}],
+        model=model, creative=True, novel=True,
+    )
 
 
 def draft_chapter(premise: str, outline: ChapterOutline | dict | None = None,
@@ -178,7 +184,10 @@ def draft_chapter(premise: str, outline: ChapterOutline | dict | None = None,
         "Write the chapter prose now and return the structured draft: prose only "
         "in `prose`, cumulative canon notes in `continuity_update`."
     )
-    return create_structured(NovelDraft, [{"role": "user", "content": "\n\n".join(parts)}], model=model)
+    return create_structured(
+        NovelDraft, [{"role": "user", "content": "\n\n".join(parts)}],
+        model=model, creative=True, novel=True,
+    )
 
 
 def proofread_chapter(draft: NovelDraft, *, min_words: int | None = None,
@@ -203,7 +212,10 @@ def proofread_chapter(draft: NovelDraft, *, min_words: int | None = None,
         "Return the complete revised chapter in the same structured schema, keeping "
         "`continuity_update` unchanged except to fix an obvious inconsistency."
     )
-    return create_structured(NovelDraft, [{"role": "user", "content": "\n\n".join(parts)}], model=model)
+    return create_structured(
+        NovelDraft, [{"role": "user", "content": "\n\n".join(parts)}],
+        model=model, creative=True, novel=True,
+    )
 
 
 def answer_from_rag(question: str, hits: list[dict], model: str | None = None) -> RagAnswer:
@@ -211,6 +223,6 @@ def answer_from_rag(question: str, hits: list[dict], model: str | None = None) -
         f"[{h.get('chunk_id')}] {h.get('text', '')}" for h in hits
     ) or "(no passages retrieved)"
     return create_structured(RagAnswer, [
-        {"role": "system", "content": "Answer only from the retrieved passages. Cite chunk ids you used."},
+        {"role": "system", "content": "Answer only from the retrieved passages. Cite chunk ids you used. If the passages do not answer the question, say so and set confidence to 0."},
         {"role": "user", "content": f"Passages:\n{passages}\n\nQuestion: {question}"},
     ], model=model)

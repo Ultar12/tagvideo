@@ -13,7 +13,7 @@ follow-ups without string parsing.
 """
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from endpoint_ai import create_structured
 
@@ -32,6 +32,19 @@ class ChatReply(BaseModel):
         default=False,
         description="True if retrieved RAG passages were provided and used",
     )
+
+    @field_validator("answer")
+    @classmethod
+    def _answer_not_empty(cls, value: str) -> str:
+        if not (value or "").strip():
+            raise ValueError("answer must not be empty")
+        return value
+
+    @field_validator("follow_up_questions")
+    @classmethod
+    def _cap_follow_ups(cls, value: list[str]) -> list[str]:
+        cleaned = [str(q).strip() for q in (value or []) if str(q).strip()]
+        return cleaned[:3]
 
 
 def chat_structured(messages: list[dict], model: str | None = None,
