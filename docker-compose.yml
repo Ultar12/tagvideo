@@ -8,6 +8,7 @@ services:
     environment:
       OLLAMA_URL: http://127.0.0.1:11434
       OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma4:e4b}
+      CHAT_MEMORY_DIR: /app/temp/chat_memory
     network_mode: host
     volumes:
       - ./temp:/app/temp

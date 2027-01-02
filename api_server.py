@@ -335,18 +335,65 @@ def novel_status():
         },
         "modules": {"engine": "endpoint_ai", "novel": "novel_ai", "ai_chat": "ai_chat"},
         "rag_collections": list_collections(),
+        "chat_memory": _chat_memory_status(),
     })
+
+
+def _chat_memory_status() -> dict:
+    try:
+        import chat_memory
+
+        return {
+            "enabled": chat_memory.memory_enabled(),
+            "database": str(chat_memory.database_path()),
+            "max_turns": chat_memory.max_turns(),
+        }
+    except Exception:  # noqa: BLE001
+        return {"enabled": False}
+
+
+@app.get("/v1/ai/memory")
+@app.post("/v1/ai/memory")
+def ai_memory():
+    """Inspect or clear a saved /ai conversation (auth required)."""
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    import chat_memory
+
+    if request.method == "POST":
+        payload = request.get_json(silent=True) or {}
+        key = chat_memory.normalize_key(
+            payload.get("conversation_key"),
+            payload.get("chat_id") or payload.get("chatId"),
+        )
+        if not key:
+            return jsonify({"error": "conversation_key or chat_id is required"}), 400
+        chat_memory.reset_conversation(key)
+        return jsonify({"ok": True, "memory_key": key, "cleared": True})
+    key = chat_memory.normalize_key(
+        request.args.get("conversation_key"),
+        request.args.get("chat_id") or request.args.get("chatId"),
+    )
+    if not key:
+        return jsonify({"error": "conversation_key or chat_id is required"}), 400
+    return jsonify({"memory_key": key, "history": chat_memory.get_history(key)})
 
 
 @app.post("/v1/ai/chat")
 def ai_chat():
     """General /ai chat (Telegram /ai + browser UI) as structured output.
 
-    Accepts OpenAI-style ``messages`` plus optional RAG grounding:
+    Accepts OpenAI-style ``messages`` plus optional persistent memory and
+    RAG grounding. With ``conversation_key`` (or ``chat_id``), saved turns
+    are loaded from the chat-memory database, merged with any history the
+    caller sent, and the new exchange is stored after answering, so the
+    endpoint remembers across restarts. ``resetHistory=true`` clears the
+    stored conversation first. RAG grounding:
     ``collection`` + ``top_k`` retrieve passages for the last user message
     and inject them in the middle of the prompt (critical instructions and
     the user's latest question stay first/last — lost-in-the-middle guard).
-    Returns a ChatReply: {answer, follow_up_questions, used_context}.
+    Returns a ChatReply: {answer, follow_up_questions, used_context,
+    memory_key}.
     Implemented by ai_chat.py (general chat only — no novel logic).
     """
     if not authorized():
@@ -355,6 +402,15 @@ def ai_chat():
     messages = payload.get("messages")
     if not isinstance(messages, list) or not messages:
         return jsonify({"error": "messages (non-empty list) is required"}), 400
+    import chat_memory
+
+    memory_key = chat_memory.normalize_key(
+        payload.get("conversation_key"), payload.get("chat_id") or payload.get("chatId")
+    )
+    reset_history = payload.get("resetHistory")
+    reset_history = reset_history is True or str(reset_history).lower() in {"1", "true", "yes"}
+    if memory_key and reset_history:
+        chat_memory.reset_conversation(memory_key)
     # Safety-net token cap: ~4 chars/token, default 12k tokens of history.
     max_chars = int(os.getenv("AI_CHAT_MAX_TOKENS", "12000")) * 4
     cleaned: list[dict] = []
@@ -372,6 +428,13 @@ def ai_chat():
         cleaned.append({"role": role, "content": content})
     if not cleaned or cleaned[-1]["role"] != "user":
         return jsonify({"error": "messages must end with a user message"}), 400
+    if memory_key and not reset_history:
+        stored = chat_memory.get_history(memory_key)
+        if stored:
+            system_msgs = [m for m in cleaned if m["role"] == "system"]
+            chat_msgs = [m for m in cleaned if m["role"] != "system"]
+            merged = chat_memory.merge_history(stored, chat_msgs)
+            cleaned = system_msgs + merged
     try:
         import ai_chat as ai_chat_module
 
@@ -392,7 +455,12 @@ def ai_chat():
         result = ai_chat_module.chat_structured(
             cleaned, model=payload.get("model") or None, used_context=bool(hits)
         )
-        return jsonify({**result.model_dump(), "context_chunks": hits})
+        if memory_key:
+            chat_memory.remember_turn(
+                memory_key, cleaned[-1]["content"], result.answer
+            )
+        return jsonify({**result.model_dump(), "context_chunks": hits,
+                        "memory_key": memory_key or None})
     except FileNotFoundError as exc:
         return jsonify({"error": str(exc)}), 404
     except Exception as exc:  # noqa: BLE001
