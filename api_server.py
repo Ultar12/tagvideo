@@ -488,7 +488,14 @@ def ai_chat():
                 if _web_search.should_search(
                     cleaned[-1]["content"], explicit=search_explicit
                 ):
-                    web_results = _web_search.search_web(cleaned[-1]["content"])
+                    # TG_TAG may forward its own Tavily key per-request
+                    # (SHARE_TAVILY_KEY_WITH_ENDPOINT=1 on TG_TAG) so EC2
+                    # reuses the same key without separate EC2 config.
+                    # Used only for this call; never stored or logged.
+                    forwarded_key = str(payload.get("tavily_api_key") or "").strip() or None
+                    web_results = _web_search.search_web(
+                        cleaned[-1]["content"], tavily_api_key=forwarded_key
+                    )
             except Exception as exc:  # noqa: BLE001 - search must never break chat
                 app.logger.warning("Web search skipped: %s", str(exc)[:200])
                 web_results = []

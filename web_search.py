@@ -9,11 +9,17 @@ results (title + URL + snippet) into the prompt as cited context, so:
 * grounding works for media calls too (context is just prompt text);
 * the model is instructed to cite only sources actually retrieved here.
 
-Providers (first configured wins, env ``WEB_SEARCH_PROVIDER`` to force):
+Providers (env ``WEB_SEARCH_PROVIDER`` to force one):
   1. Tavily   — ``TAVILY_API_KEY`` (AI-search API, generous free tier)
-  2. Serper   — ``SERPER_API_KEY`` (Google results, cheap)
-  3. Brave    — ``BRAVE_SEARCH_API_KEY``
-  4. DuckDuckGo — no key needed (``ddgs`` package; used when installed)
+  2. DuckDuckGo — no key needed (``ddgs`` package; used when installed)
+
+Fallback chain (``auto`` mode, the default): Tavily first, then
+DuckDuckGo. Any provider that errors (quota, auth, network) or returns
+no usable results falls through to the next, and Tavily itself retries
+keyless (``X-Tavily-Access-Mode: keyless``, rate-limited) before giving
+up — per the Tavily agent-setup skill (Path E: REST API).
+``WEB_SEARCH_PROVIDER`` forces a single provider;
+``WEB_SEARCH_FALLBACK=0`` disables the chain.
 
 Set ``WEB_SEARCH_ENABLED=0`` to turn live search off entirely, or
 ``WEB_SEARCH_PROVIDER=off``. Results are cached in-process for
@@ -65,10 +71,6 @@ def configured_provider() -> str:
         return forced
     if os.getenv("TAVILY_API_KEY", "").strip():
         return "tavily"
-    if os.getenv("SERPER_API_KEY", "").strip():
-        return "serper"
-    if os.getenv("BRAVE_SEARCH_API_KEY", "").strip():
-        return "brave"
     return "duckduckgo"
 
 
@@ -131,65 +133,46 @@ def _duckduckgo_unwrap(url: str) -> str:
     return url
 
 
-def _search_tavily(query: str, count: int) -> list[dict[str, str]]:
-    key = os.getenv("TAVILY_API_KEY", "").strip()
-    if not key:
-        return []
-    resp = requests.post(
-        "https://api.tavily.com/search",
-        json={
-            "api_key": key,
-            "query": query,
-            "max_results": count,
-            "search_depth": "basic",
-            "include_answer": False,
-        },
-        timeout=_TIMEOUT,
-    )
-    resp.raise_for_status()
+def _search_tavily(query: str, count: int, *, api_key: str | None = None) -> list[dict[str, str]]:
+    # ``api_key`` lets a caller that owns the key (e.g. TG_TAG on Heroku,
+    # which forwards it over the authenticated endpoint link) supply it
+    # per-request; the EC2 endpoint never stores forwarded keys.
+    key = (api_key or "").strip() or os.getenv("TAVILY_API_KEY", "").strip()
+    payload: dict[str, Any] = {
+        "query": query,
+        "max_results": count,
+        "search_depth": "basic",
+        "include_answer": False,
+    }
+    headers: dict[str, str] = {}
+    if key:
+        payload["api_key"] = key
+    else:
+        # Keyless mode (skill Path E): rate-limited, no key needed.
+        headers["X-Tavily-Access-Mode"] = "keyless"
+    try:
+        resp = requests.post(
+            "https://api.tavily.com/search", json=payload, headers=headers, timeout=_TIMEOUT
+        )
+        resp.raise_for_status()
+    except requests.HTTPError as exc:
+        if not key:
+            raise
+        # Key rejected/quota dead: retry once keyless before the chain
+        # falls through to the next provider.
+        logger.warning("Tavily keyed search failed (%s); retrying keyless.", str(exc)[:160])
+        payload.pop("api_key", None)
+        resp = requests.post(
+            "https://api.tavily.com/search",
+            json=payload,
+            headers={"X-Tavily-Access-Mode": "keyless"},
+            timeout=_TIMEOUT,
+        )
+        resp.raise_for_status()
     data = resp.json() if isinstance(resp.json(), dict) else {}
     return [
         _result(item.get("title"), item.get("url"), item.get("content"))
         for item in (data.get("results") or [])
-        if isinstance(item, dict)
-    ]
-
-
-def _search_serper(query: str, count: int) -> list[dict[str, str]]:
-    key = os.getenv("SERPER_API_KEY", "").strip()
-    if not key:
-        return []
-    resp = requests.post(
-        "https://google.serper.dev/search",
-        headers={"X-API-KEY": key, "Content-Type": "application/json"},
-        json={"q": query, "num": count},
-        timeout=_TIMEOUT,
-    )
-    resp.raise_for_status()
-    data = resp.json() if isinstance(resp.json(), dict) else {}
-    return [
-        _result(item.get("title"), item.get("link"), item.get("snippet"))
-        for item in (data.get("organic") or [])
-        if isinstance(item, dict)
-    ]
-
-
-def _search_brave(query: str, count: int) -> list[dict[str, str]]:
-    key = os.getenv("BRAVE_SEARCH_API_KEY", "").strip()
-    if not key:
-        return []
-    resp = requests.get(
-        "https://api.search.brave.com/res/v1/web/search",
-        headers={"X-Subscription-Token": key, "Accept": "application/json"},
-        params={"q": query, "count": count},
-        timeout=_TIMEOUT,
-    )
-    resp.raise_for_status()
-    data = resp.json() if isinstance(resp.json(), dict) else {}
-    web = data.get("web") if isinstance(data.get("web"), dict) else {}
-    return [
-        _result(item.get("title"), item.get("url"), item.get("description"))
-        for item in (web.get("results") or [])
         if isinstance(item, dict)
     ]
 
@@ -230,34 +213,82 @@ def _search_duckduckgo(query: str, count: int) -> list[dict[str, str]]:
 
 _PROVIDERS = {
     "tavily": _search_tavily,
-    "serper": _search_serper,
-    "brave": _search_brave,
     "duckduckgo": _search_duckduckgo,
 }
 
+# Fallback order for auto mode: best-quality AI search first, free
+# DuckDuckGo last (always available, no key). Providers without a key
+# (except DuckDuckGo and keyless-capable Tavily) are skipped, not errors.
+_CHAIN_ORDER = ("tavily", "duckduckgo")
+_KEYLESS_PROVIDERS = {"tavily", "duckduckgo"}
 
-def search_web(query: str, *, count: int | None = None) -> list[dict[str, str]]:
-    """Search once (with cache); returns ``[{title, url, snippet}]`` or ``[]``."""
+
+def fallback_enabled() -> bool:
+    return os.getenv("WEB_SEARCH_FALLBACK", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def provider_chain() -> list[str]:
+    """Providers to try, in order, for the current configuration."""
+    forced = os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower()
+    if forced and forced != "auto":
+        return [forced] if forced in _PROVIDERS else []
+    if not fallback_enabled():
+        return [configured_provider()]
+    chain: list[str] = []
+    for name in _CHAIN_ORDER:
+        env_key = {"tavily": "TAVILY_API_KEY"}.get(name)
+        if name in _KEYLESS_PROVIDERS or (env_key and os.getenv(env_key, "").strip()):
+            chain.append(name)
+    return chain or ["duckduckgo"]
+
+
+def _run_chain(query: str, count: int, *, tavily_api_key: str | None = None) -> tuple[list[dict[str, str]], str]:
+    """Try each provider in the chain until one returns usable results."""
+    last_error: Exception | None = None
+    for name in provider_chain():
+        fn = _PROVIDERS[name]
+        try:
+            if name == "tavily" and tavily_api_key:
+                results = [r for r in fn(query, count, api_key=tavily_api_key) if r.get("url")][:count]
+            else:
+                results = [r for r in fn(query, count) if r.get("url")][:count]
+        except Exception as exc:  # noqa: BLE001 - fall through to next provider
+            last_error = exc
+            logger.warning("Web search (%s) failed for %r: %s", name, query[:80], str(exc)[:200])
+            continue
+        if results:
+            return results, name
+        logger.debug("Web search (%s) returned no results for %r.", name, query[:80])
+    if last_error is not None:
+        logger.warning("All web search providers failed; last error: %s", str(last_error)[:200])
+    return [], ""
+
+
+def search_web(query: str, *, count: int | None = None, tavily_api_key: str | None = None) -> list[dict[str, str]]:
+    """Search with the provider fallback chain (with cache).
+
+    Returns ``[{title, url, snippet}]`` from the first provider that
+    succeeds, or ``[]`` if every provider fails — search must never
+    break chat.
+    """
     cleaned = re.sub(r"\s+", " ", str(query or "")).strip()
     if not cleaned or not search_enabled():
         return []
-    provider = configured_provider()
-    fn = _PROVIDERS.get(provider)
-    if fn is None:
-        logger.warning("Unknown WEB_SEARCH_PROVIDER %r; skipping web search.", provider)
+    chain = provider_chain()
+    if not chain:
+        logger.warning("Unknown WEB_SEARCH_PROVIDER %r; skipping web search.",
+                       os.getenv("WEB_SEARCH_PROVIDER", ""))
         return []
     n = max_results() if count is None else max(1, min(10, int(count)))
-    cache_key = f"{provider}|{n}|{cleaned.lower()}"
+    cache_key = f"{'+'.join(chain)}|{n}|{cleaned.lower()}"
     ttl = cache_ttl()
     if ttl > 0:
         hit = _CACHE.get(cache_key)
         if hit and hit[0] > time.time():
             return list(hit[1])
-    try:
-        results = [r for r in fn(cleaned, n) if r.get("url")][:n]
-    except Exception as exc:  # noqa: BLE001 - search must never break chat
-        logger.warning("Web search (%s) failed for %r: %s", provider, cleaned[:80], str(exc)[:200])
-        return []
+    results, provider_used = _run_chain(cleaned, n, tavily_api_key=tavily_api_key)
+    if provider_used:
+        logger.info("Web search via %s for %r (%d results).", provider_used, cleaned[:80], len(results))
     if ttl > 0 and results:
         _CACHE[cache_key] = (time.time() + ttl, list(results))
     return results
@@ -284,9 +315,37 @@ SEARCH_CONTEXT_RULES = (
     "When web search results are provided in the conversation, answer from them "
     "for current/external facts, cite sources as [1], [2], ... matching the "
     "numbered results, and never invent a source, URL, date, or number that is "
-    "not in those results. If the results do not answer the question, say so "
-    "plainly instead of guessing."
+    "not in those results. Citation rules: only cite a result number if you "
+    "actually used that result's snippet for the claim; use at most two "
+    "citation numbers per sentence; never cite a number higher than the "
+    "number of results provided; do not repeat the same citation number "
+    "back-to-back. If the results do not answer the question, say so "
+    "plainly instead of guessing. Do NOT write a 'Sources:' list yourself — "
+    "the app appends the source links automatically from the results used."
 )
+
+
+def format_sources_footer(results: list[dict[str, str]], *, used_numbers: Any = None) -> str:
+    """Render a deterministic ``Sources:`` footer from retrieved results.
+
+    ``used_numbers`` (1-based citation numbers found in the answer) limits
+    the footer to sources actually cited; without it, all results list.
+    Returns ``""`` when there is nothing to list.
+    """
+    if not results:
+        return ""
+    wanted: set[int] | None = None
+    if used_numbers is not None:
+        wanted = {int(n) for n in used_numbers if 1 <= int(n) <= len(results)}
+        if not wanted:
+            return ""
+    lines = ["Sources:"]
+    for index, result in enumerate(results, start=1):
+        if wanted is not None and index not in wanted:
+            continue
+        title = result.get("title") or result.get("url") or ""
+        lines.append(f"[{index}] {title} — {result.get('url')}".rstrip(" —"))
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
 def build_grounded_prompt(user_prompt: str, results: list[dict[str, str]], *, query: str = "") -> str:

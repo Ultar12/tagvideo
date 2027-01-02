@@ -61,7 +61,7 @@ def test_ai_chat_injects_web_context(monkeypatch):
 
     results = [{"title": "News", "url": "https://example.com/a", "snippet": "Body text."}]
     monkeypatch.setattr(ai_chat_module, "chat_structured", fake_chat_structured)
-    monkeypatch.setattr(web_search, "search_web", lambda q, count=None: results)
+    monkeypatch.setattr(web_search, "search_web", lambda q, count=None, tavily_api_key=None: results)
     client = api_server.app.test_client()
     resp = client.post("/v1/ai/chat", json={
         "messages": [{"role": "user", "content": "What is the latest news?"}],
@@ -83,7 +83,7 @@ def test_ai_chat_search_false_skips_search(monkeypatch):
 
     monkeypatch.setattr(ai_chat_module, "chat_structured", fake_chat_structured)
 
-    def boom(query, count=None):  # pragma: no cover - must never run
+    def boom(query, count=None, tavily_api_key=None):  # pragma: no cover - must never run
         raise AssertionError("search_web must not be called")
 
     monkeypatch.setattr(web_search, "search_web", boom)
@@ -94,3 +94,34 @@ def test_ai_chat_search_false_skips_search(monkeypatch):
     }, headers=HEADERS)
     assert resp.status_code == 200, resp.get_data(as_text=True)
     assert resp.get_json()["web_results"] == []
+
+
+def test_ai_chat_uses_forwarded_tavily_key(monkeypatch):
+    """TG_TAG forwards its Tavily key; EC2 uses it for that call only."""
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    web_search._reset_cache_for_tests()
+    captured = {}
+
+    def fake_chat_structured(messages, model=None, used_context=False):
+        return ChatReply(answer="Grounded [1]", used_context=used_context)
+
+    monkeypatch.setattr(ai_chat_module, "chat_structured", fake_chat_structured)
+
+    fake_resp = Mock()
+    fake_resp.raise_for_status = Mock()
+    fake_resp.json = Mock(return_value={"results": [
+        {"title": "News", "url": "https://example.com/a", "content": "Body."},
+    ]})
+    with patch("web_search.requests.post", return_value=fake_resp) as post:
+        client = api_server.app.test_client()
+        resp = client.post("/v1/ai/chat", json={
+            "messages": [{"role": "user", "content": "What is the latest news?"}],
+            "search": True,
+            "tavily_api_key": "tvly-forwarded-ec2",
+        }, headers=HEADERS)
+        captured["call"] = post.call_args
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert captured["call"].kwargs["json"]["api_key"] == "tvly-forwarded-ec2"
+    assert resp.get_json()["web_results"][0]["url"] == "https://example.com/a"
+    # Forwarded key is never persisted to EC2 env/config.
+    assert web_search.os.getenv("TAVILY_API_KEY", "") == ""

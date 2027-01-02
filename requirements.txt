@@ -14,7 +14,7 @@ av==13.1.0
 Pillow
 requests
 # Live web search for /v1/ai/chat (web_search.py): DuckDuckGo needs no key;
-# Tavily/Serper/Brave are used instead when their API-key env vars are set.
+# Tavily is used instead when TAVILY_API_KEY is set.
 ddgs>=9.0
 
 numpy
