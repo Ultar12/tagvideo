@@ -89,21 +89,78 @@ def cache_ttl() -> int:
     return _env_int("WEB_SEARCH_CACHE_SECONDS", 300, 0, 86400)
 
 
+def extract_search_query(prompt: str) -> str:
+    """Return the text that should actually be searched for.
+
+    Reply-style prompts wrap the user's real question around quoted
+    material, e.g.::
+
+        [Quoted Message]:
+        "Yes, users have reported issues ... [1, 5]. ..."
+
+        [My Instruction]:
+        Best way to promote wallart forostly Europeans
+
+    Searching the whole blob finds pages about the *quoted* text and
+    makes the model answer from "the provided material" instead of
+    browsing for the new question. Prefer the explicit instruction
+    part; otherwise search the prompt as-is.
+    """
+    text = (prompt or "").strip()
+    if not text:
+        return ""
+    match = re.search(
+        r"\[my instruction\]\s*:?\s*(.+)",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if match and match.group(1).strip():
+        return match.group(1).strip()
+    # Strip a leading quoted block when there is no explicit instruction.
+    text = re.sub(
+        r"^\[quoted message\]\s*:?\s*\"[^\"]*\"\s*",
+        "",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    ).strip()
+    # Drop leftover bracket labels and surrounding quotes.
+    text = re.sub(r"^\[[^\]]+\]\s*:?\s*", "", text).strip().strip('"').strip()
+    return text or (prompt or "").strip()
+
+
 def needs_search(prompt: str) -> bool:
-    """Heuristic for auto mode: does this prompt likely need live facts?"""
-    text = f" {(prompt or '').lower()} "
+    """Heuristic for auto mode: does this prompt likely need live facts?
+
+    Judged on the extracted search query (the user's actual question),
+    not on quoted/replied material wrapped around it.
+    """
+    query = extract_search_query(prompt)
+    text = f" {query.lower()} "
     if any(hint in text for hint in _FRESHNESS_HINTS):
         return True
     # Questions about external entities/events usually benefit; greetings
     # and pure rewriting/translation/summarisation tasks do not.
-    stripped = (prompt or "").strip()
+    stripped = query.strip()
     if len(stripped) < 4:
         return False
     if re.match(r"^(hi|hello|hey|thanks|thank you|ok|okay|sure|yes|no)\b", stripped.lower()):
         return False
     if re.search(r"\b(summari[sz]e|translate|rewrite|rephrase|proofread)\b", stripped.lower()):
         return False
-    return bool(re.search(r"\b(who|what|when|where|why|how)\b", stripped.lower()))
+    if re.search(r"\b(who|what|when|where|why|how)\b", stripped.lower()):
+        return True
+    # Advice/recommendation/how-to questions about the real world ("best
+    # way to promote wall art for Europeans", "how to fix a black
+    # screen") benefit from browsing too — they have no freshness words
+    # and often no wh-word, which is why replies used to skip search.
+    if re.search(
+        r"\b(best way|best ways|how to|how do i|how can i|tips?|advice|"
+        r"recommend|suggest|steps? to|ways to|fix|repair|troubleshoot|"
+        r"promote|market|sell|grow|increase|improve)\b",
+        stripped.lower(),
+    ):
+        return True
+    return False
 
 
 def _clean(text: Any) -> str:
@@ -295,7 +352,7 @@ def search_web(query: str, *, count: int | None = None, tavily_api_key: str | No
 
 
 def format_search_context(results: list[dict[str, str]], *, query: str = "") -> str:
-    """Render results as prompt context with numbered, citable sources."""
+    """Render results as plain prompt context (no citations shown to users)."""
     if not results:
         return ""
     lines = [
@@ -312,40 +369,46 @@ def format_search_context(results: list[dict[str, str]], *, query: str = "") -> 
 
 
 SEARCH_CONTEXT_RULES = (
-    "When web search results are provided in the conversation, answer from them "
-    "for current/external facts, cite sources as [1], [2], ... matching the "
-    "numbered results, and never invent a source, URL, date, or number that is "
-    "not in those results. Citation rules: only cite a result number if you "
-    "actually used that result's snippet for the claim; use at most two "
-    "citation numbers per sentence; never cite a number higher than the "
-    "number of results provided; do not repeat the same citation number "
-    "back-to-back. If the results do not answer the question, say so "
-    "plainly instead of guessing. Do NOT write a 'Sources:' list yourself — "
-    "the app appends the source links automatically from the results used."
+    "When web search results are provided in the conversation, use them "
+    "for current/external facts and answer in a normal, natural chat "
+    "style. Never add citation markers like [1], [2] or [1, 5], never "
+    "mention sources, source numbers, or URLs, and never write a "
+    "'Sources:' list. Just give the answer directly as if you knew it. "
+    "Never invent a URL, date, or number that is not in those results. "
+    "If the results do not answer the question, say so plainly instead "
+    "of guessing."
 )
 
 
-def format_sources_footer(results: list[dict[str, str]], *, used_numbers: Any = None) -> str:
-    """Render a deterministic ``Sources:`` footer from retrieved results.
+def strip_citation_markers(text: str) -> str:
+    """Remove stray [1] / [1, 5] style citation markers from an answer.
 
-    ``used_numbers`` (1-based citation numbers found in the answer) limits
-    the footer to sources actually cited; without it, all results list.
-    Returns ``""`` when there is nothing to list.
+    The search prompt now forbids citations, but models still emit them
+    sometimes (and old saved history can contain them). This is a final
+    safety net so /ai and /ui answers read like normal chat. Only short
+    numeric bracket groups are touched; ordinary bracketed text is kept.
     """
-    if not results:
-        return ""
-    wanted: set[int] | None = None
-    if used_numbers is not None:
-        wanted = {int(n) for n in used_numbers if 1 <= int(n) <= len(results)}
-        if not wanted:
-            return ""
-    lines = ["Sources:"]
-    for index, result in enumerate(results, start=1):
-        if wanted is not None and index not in wanted:
-            continue
-        title = result.get("title") or result.get("url") or ""
-        lines.append(f"[{index}] {title} — {result.get('url')}".rstrip(" —"))
-    return "\n".join(lines) if len(lines) > 1 else ""
+    if not text:
+        return text
+    # Drop a trailing "Sources:" block the model wrote itself (the prompt
+    # forbids it, but models sometimes add one anyway).
+    _lines = text.splitlines()
+    for _i, _line in enumerate(_lines):
+        _stripped = _line.strip().strip("*").strip().lower()
+        if _stripped.startswith("sources:") or _stripped == "sources":
+            _lines = _lines[:_i]
+            break
+    text = "\n".join(_lines)
+    def _drop(match: re.Match) -> str:
+        nums = [int(n) for n in re.findall(r"\d+", match.group(0))]
+        # Citations are 1-based; keep [0] (e.g. array[0] in code text).
+        return "" if nums and min(nums) >= 1 else match.group(0)
+
+    cleaned = re.sub(r"\s*\[\d+(?:\s*,\s*\d+)*\]", _drop, text)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+([.,;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 def build_grounded_prompt(user_prompt: str, results: list[dict[str, str]], *, query: str = "") -> str:

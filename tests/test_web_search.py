@@ -22,6 +22,25 @@ def test_needs_search_heuristic():
     assert web_search.needs_search("Who won the match?")
     assert not web_search.needs_search("hi")
     assert not web_search.needs_search("Summarize this text")
+    # Normal advice questions must browse too (no freshness/wh words).
+    assert web_search.needs_search("Best way to promote wall art for Europeans")
+    assert web_search.needs_search("How to fix a phone screen that goes black")
+
+
+def test_extract_search_query_uses_instruction_not_quote():
+    # Replying to an AI answer: search the NEW question, not the quote.
+    blob = (
+        '[Quoted Message]:\n"Yes, users have reported issues ... [1, 5]."'
+        "\n\n[My Instruction]:\nBest way to promote wallart forostly Europeans"
+    )
+    assert web_search.extract_search_query(blob) == (
+        "Best way to promote wallart forostly Europeans"
+    )
+    assert web_search.needs_search(blob)
+    # Plain prompts pass through unchanged.
+    assert web_search.extract_search_query("What is the latest news?") == (
+        "What is the latest news?"
+    )
 
 
 def test_should_search_modes():
@@ -75,6 +94,10 @@ def test_ai_chat_injects_web_context(monkeypatch):
     # Last user message stays last (lost-in-the-middle guard).
     assert captured["messages"][-1]["content"] == "What is the latest news?"
     assert captured["used_context"] is True
+    # Normal chat: [1] markers stripped from the returned answer.
+    assert body["answer"] == "Grounded answer"
+    assert "[1]" not in body["answer"]
+    assert "Sources:" not in body["answer"]
 
 
 def test_ai_chat_search_false_skips_search(monkeypatch):

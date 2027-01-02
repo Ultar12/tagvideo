@@ -494,7 +494,8 @@ def ai_chat():
                     # Used only for this call; never stored or logged.
                     forwarded_key = str(payload.get("tavily_api_key") or "").strip() or None
                     web_results = _web_search.search_web(
-                        cleaned[-1]["content"], tavily_api_key=forwarded_key
+                        _web_search.extract_search_query(cleaned[-1]["content"]),
+                        tavily_api_key=forwarded_key,
                     )
             except Exception as exc:  # noqa: BLE001 - search must never break chat
                 app.logger.warning("Web search skipped: %s", str(exc)[:200])
@@ -512,6 +513,15 @@ def ai_chat():
             cleaned, model=payload.get("model") or None,
             used_context=bool(hits or web_results),
         )
+        # Normal-chat answers: no [1]/[1, 5] markers, no Sources list.
+        # The prompt already forbids them; strip any strays so Telegram
+        # /ai and the browser UI never show them.
+        try:
+            import web_search as _ws_strip
+
+            result.answer = _ws_strip.strip_citation_markers(result.answer or "")
+        except Exception:  # noqa: BLE001 - cleanup must never break chat
+            pass
         if memory_key:
             chat_memory.remember_turn(
                 memory_key, cleaned[-1]["content"], result.answer
