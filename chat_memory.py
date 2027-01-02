@@ -1,6 +1,6 @@
 """Persistent chat memory for the /v1/ai/chat endpoint (tagvideo).
 
-TG_TAG's Telegram /ai sends OpenAI-style ``messages`` on every call and
+TG_TAG's Telegram /ai sends chat-style ``messages`` on every call and
 keeps its own history in its database (chat_memory.py there). This module
 is the server-side twin: when a request carries a ``conversation_key``
 (or ``chat_id``), tagvideo loads that conversation's saved turns from

@@ -397,7 +397,7 @@ def ai_memory():
 def ai_chat():
     """General /ai chat (Telegram /ai + browser UI) as structured output.
 
-    Accepts OpenAI-style ``messages`` plus optional persistent memory and
+    Accepts chat-style ``messages`` plus optional persistent memory and
     RAG grounding. With ``conversation_key`` (or ``chat_id``), saved turns
     are loaded from the chat-memory database, merged with any history the
     caller sent, and the new exchange is stored after answering, so the

@@ -5,7 +5,7 @@ Pipeline (see README_MANIM.md):
      timeline for the whole video.
   2. Transcribe word-timed cues with faster-whisper (auto_caption), so the
      LLM can place actions at exact spoken moments ("at 3.4s, on 'Stop!'").
-  3. Ask the configured LLM (Gemini or OpenAI, same helpers as /ai) to write
+  3. Ask the configured LLM (Gemini/Ollama, same helpers as /ai) to write
      ONE Manim scene class that loads the character sheet and animates it
      to those timestamps. The generated code is validated statically and
      never executed unsafely; one automatic repair round is attempted.
@@ -498,7 +498,7 @@ def build_manim_video(
 def _cli_ask_llm(prompt: str) -> str:
     """Sync LLM call for tagvideo use via the shared endpoint engine.
 
-    endpoint_ai already speaks to OpenAI (or a local Ollama backend) with
+    endpoint_ai already speaks to Gemini (or a local Ollama backend) with
     ENDPOINT_MODEL config, so the engines reuse it instead of needing
     their own API keys on the EC2 box.
     """

@@ -51,7 +51,7 @@ def chat_structured(messages: list[dict], model: str | None = None,
                     used_context: bool = False) -> ChatReply:
     """General chat as a structured ChatReply.
 
-    ``messages`` is the caller's OpenAI-style history; the caller is
+    ``messages`` is the caller's chat-style history; the caller is
     responsible for token-budgeting it (TG_TAG uses novel_context budgets;
     the endpoint also caps total characters as a safety net).
     """

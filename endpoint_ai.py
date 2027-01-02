@@ -1,10 +1,12 @@
 """Shared Instructor engine for every tagvideo AI endpoint.
 
 This module is the ONLY place that talks to the model client. It owns:
-  * the patched Instructor/OpenAI client (backend: openai or ollama),
-  * model selection (ENDPOINT_MODEL / NOVEL_MODEL fallback),
+  * the patched Instructor client (backend: gemini, the default, or a
+    local Ollama backend via Instructor's native Ollama client),
+  * model selection (ENDPOINT_MODEL / NOVEL_MODEL fallback, then
+    GEMINI_CHAT_MODEL),
   * hardened sampling (temperature 0.0, top_p 0.95, balanced penalties —
-    Gemini native has no penalties; they apply on OpenAI-compatible paths),
+    Gemini native has no penalties; they apply on the Ollama path),
   * the strict anti-hallucination system instruction,
   * retry + completion-token cap policy,
   * ``create_structured()`` — the one call every feature uses, with an
@@ -19,11 +21,11 @@ share one connection/config, but their prompts, schemas, and logic stay
 completely separate.
 
 Grounding note: Google Search grounding (``googleSearch`` tool) is a native
-Gemini API feature and cannot be expressed through the OpenAI-compatible
-Instructor client. TG_TAG's direct ``ask_gemini_chat`` path enables it for
-/a i and the UI handler; this endpoint relies on RAG passage grounding plus
-the strict instruction below. ``ENDPOINT_GROUNDING=1`` is reserved/documented
-for a future native-Gemini backend switch.
+Gemini API feature and cannot be expressed through Instructor's structured
+client. TG_TAG's direct ``ask_gemini_chat`` path enables it for /ai and the
+UI handler; this endpoint relies on RAG passage grounding plus the strict
+instruction below. ``ENDPOINT_GROUNDING=1`` is reserved/documented for a
+future native-grounding switch.
 """
 from __future__ import annotations
 
@@ -36,11 +38,12 @@ _client_lock = threading.Lock()
 
 
 def default_model() -> str:
-    """ENDPOINT_MODEL wins; NOVEL_MODEL kept as a legacy fallback."""
+    """ENDPOINT_MODEL wins; NOVEL_MODEL/GEMINI_CHAT_MODEL are fallbacks."""
     return (
         os.getenv("ENDPOINT_MODEL", "").strip()
         or os.getenv("NOVEL_MODEL", "").strip()
-        or "gpt-6-luna"
+        or os.getenv("GEMINI_CHAT_MODEL", "").strip()
+        or "gemini-3.5-flash-lite"
     )
 
 
@@ -49,7 +52,11 @@ MAX_RETRIES = int(os.getenv("ENDPOINT_MAX_RETRIES", os.getenv("NOVEL_MAX_RETRIES
 
 
 def backend() -> str:
-    return os.getenv("ENDPOINT_BACKEND", os.getenv("NOVEL_BACKEND", "openai")).strip().lower()
+    """'gemini' (default) or 'ollama'. Anything else maps to 'gemini'."""
+    raw = os.getenv("ENDPOINT_BACKEND", os.getenv("NOVEL_BACKEND", "gemini")).strip().lower()
+    if raw == "ollama":
+        return "ollama"
+    return "gemini"
 
 
 # ---------------------------------------------------------------------------
@@ -91,21 +98,19 @@ GROUNDING_ENABLED = (os.getenv("ENDPOINT_GROUNDING", "") or "").strip().lower() 
 
 
 def sampling_kwargs(*, creative: bool = False) -> dict:
-    """OpenAI-compatible sampling kwargs for one structured/text call.
+    """Instructor sampling kwargs for one structured/text call.
 
-    Penalties are only sent on non-Ollama backends (Ollama's OpenAI shim
-    ignores/rejects some fields); top_k is Gemini/OpenRouter-style and is
-    likewise skipped for Ollama. temperature/top_p/penalties are balanced:
-    frequency == presence unless explicitly split by env.
+    Penalties only apply on the Ollama path (Gemini native has no penalty
+    fields and Instructor's Gemini client rejects unknown kwargs).
+    temperature/top_p are balanced: frequency == presence unless split.
     """
     kwargs: dict = {
         "temperature": CREATIVE_TEMPERATURE if creative else TEMPERATURE,
         "top_p": TOP_P,
     }
-    if backend() != "ollama":
+    if backend() == "ollama":
         kwargs["frequency_penalty"] = FREQUENCY_PENALTY
         kwargs["presence_penalty"] = PRESENCE_PENALTY
-        kwargs["top_k"] = TOP_K
     return kwargs
 
 
@@ -176,6 +181,12 @@ def slop_issues(text: str) -> list[str]:
 
 
 def instructor_client():
+    """Patched Instructor client for the configured backend.
+
+    Gemini (default): Instructor's native Gemini client over
+    ``google-genai`` with GEMINI_API_KEY. Ollama: Instructor's native
+    Ollama client against OLLAMA_URL. No third-party LLM SDK shim involved.
+    """
     global _client
     if _client is not None:
         return _client
@@ -183,28 +194,34 @@ def instructor_client():
         if _client is not None:
             return _client
         import instructor
-        from openai import OpenAI
 
         if backend() == "ollama":
-            base_url = os.getenv("OLLAMA_OPENAI_URL", "http://127.0.0.1:11434/v1")
-            raw = OpenAI(base_url=base_url, api_key=os.getenv("OLLAMA_API_KEY", "ollama"))
-            mode = instructor.Mode.JSON
-        else:
-            raw = OpenAI()  # reads OPENAI_API_KEY / OPENAI_API_BASE
-            mode = (
-                instructor.Mode.MD_JSON
-                if os.getenv("ENDPOINT_INSTRUCTOR_MODE", os.getenv("NOVEL_INSTRUCTOR_MODE")) == "md_json"
-                else instructor.Mode.JSON
+            base_url = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+            _client = instructor.from_ollama(
+                model=os.getenv("OLLAMA_MODEL", "gemma4:e4b").strip() or "gemma4:e4b",
+                base_url=base_url,
+                mode=instructor.Mode.JSON,
             )
-        _client = instructor.from_openai(raw, mode=mode)
+        else:
+            api_key = os.getenv("GEMINI_API_KEY", "").strip()
+            if not api_key:
+                raise RuntimeError(
+                    "GEMINI_API_KEY is not configured on tagvideo. "
+                    "Set GEMINI_API_KEY (and optionally ENDPOINT_MODEL) in the EC2 env."
+                )
+            _client = instructor.from_gemini(
+                model=f"gemini/{MODEL}",
+                api_key=api_key,
+                mode=instructor.Mode.JSON,
+            )
         return _client
 
 
 def _completion_cap() -> int:
     cap = os.getenv("ENDPOINT_MAX_COMPLETION_TOKENS",
                     os.getenv("NOVEL_MAX_COMPLETION_TOKENS", "")).strip()
-    if not cap and backend() != "ollama":
-        # Chapter drafts are large structured outputs; the proxy default cap
+    if not cap and backend() == "gemini":
+        # Chapter drafts are large structured outputs; the default cap
         # truncates them. Ollama ignores/rejects the field, so skip it there.
         cap = "8000"
     return int(cap) if cap.isdigit() and int(cap) > 0 else 0
@@ -230,7 +247,7 @@ def create_structured(response_model, messages: list[dict], model: str | None = 
     cap = _completion_cap()
     if cap:
         kwargs["max_completion_tokens"] = cap
-    result = instructor_client().chat.completions.create(**kwargs, max_retries=MAX_RETRIES)
+    result = _create(**kwargs)
     if validate and VALIDATE_PASSES > 0:
         result = _critic_pass(result, response_model, model=model, creative=creative)
     return result
@@ -280,7 +297,7 @@ def _critic_pass(result, response_model, *, model: str | None, creative: bool):
         if cap:
             kwargs["max_completion_tokens"] = cap
         try:
-            repaired = instructor_client().chat.completions.create(**kwargs, max_retries=MAX_RETRIES)
+            repaired = _create(**kwargs)
         except Exception:
             break
         repaired_issues = collect(repaired)
@@ -292,10 +309,50 @@ def _critic_pass(result, response_model, *, model: str | None, creative: bool):
     return best
 
 
+def _create(**kwargs):
+    """Dispatch one Instructor call in the shape the backend expects.
+
+    Gemini: ``client.create(model=..., response_model=..., messages=...)``.
+    Ollama: same Instructor surface (native Ollama client), model is
+    pinned at client construction so it is dropped here.
+    """
+    client = instructor_client()
+    if backend() == "ollama":
+        kwargs.pop("model", None)
+        kwargs.pop("max_completion_tokens", None)
+    return client.create(**kwargs, max_retries=MAX_RETRIES)
+
+
 def chat_text(messages: list[dict], model: str | None = None) -> str:
     """Plain-text chat via the same patched client (no response_model)."""
-    resp = instructor_client().chat.completions.create(
-        model=model or MODEL, messages=hardened_messages(messages),
-        **sampling_kwargs(),
+    if backend() == "ollama":
+        from ollama import Client as _OllamaClient
+
+        base_url = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+        chosen = (model or "").strip() or os.getenv("OLLAMA_MODEL", "gemma4:e4b").strip() or "gemma4:e4b"
+        resp = _OllamaClient(host=base_url).chat(
+            model=chosen, messages=hardened_messages(messages),
+        )
+        message = resp.get("message") or {}
+        return str(message.get("content") or "")
+    from google import genai as _genai
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not configured on tagvideo.")
+    client = _genai.Client(api_key=api_key)
+    msgs = hardened_messages(messages)
+    system_text = "\n\n".join(str(m.get("content") or "") for m in msgs if m.get("role") == "system")
+    turns = [m for m in msgs if m.get("role") != "system"]
+    contents = [
+        {"role": "model" if m.get("role") == "assistant" else "user",
+         "parts": [{"text": str(m.get("content") or "")}]}
+        for m in turns
+    ]
+    config: dict = {"temperature": TEMPERATURE, "top_p": TOP_P}
+    if system_text:
+        config["system_instruction"] = system_text
+    resp = client.models.generate_content(
+        model=(model or MODEL), contents=contents, config=config,
     )
-    return resp.choices[0].message.content or ""
+    return (getattr(resp, "text", "") or "").strip()

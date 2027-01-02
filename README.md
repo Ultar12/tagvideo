@@ -236,9 +236,9 @@ All endpoints use the same `Authorization: Bearer $VIDEO_ENGINE_TOKEN` auth:
 | `POST /v1/ai/chat` | `{messages, collection?, top_k?}` → structured general `/ai` reply (Telegram `/ai` + UI chat) |
 | `GET /ui` | Minimal browser UI for the above |
 
-Configuration (see `.env.example`): `ENDPOINT_BACKEND=openai|ollama`
+Configuration (see `.env.example`): `ENDPOINT_BACKEND=gemini|ollama`
 (legacy `NOVEL_BACKEND` still works), `ENDPOINT_MODEL` (legacy `NOVEL_MODEL`),
 `RAG_DIR`, `RAG_EMBEDDER=auto|local|tfidf`, `RAG_CHUNK_CHARS`.
 On EC2 the default backend can route through Ollama
-(`NOVEL_BACKEND=ollama`, `OLLAMA_OPENAI_URL`); elsewhere the OpenAI-compatible
-client (`OPENAI_API_KEY`/`OPENAI_API_BASE`) is used.
+(`NOVEL_BACKEND=ollama`, `OLLAMA_URL`); elsewhere Gemini via
+`GEMINI_API_KEY` is used.
