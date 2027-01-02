@@ -13,6 +13,9 @@ faster-whisper==1.2.1
 av==13.1.0
 Pillow
 requests
+# Live web search for /v1/ai/chat (web_search.py): DuckDuckGo needs no key;
+# Tavily/Serper/Brave are used instead when their API-key env vars are set.
+ddgs>=9.0
 
 numpy
 --extra-index-url https://download.pytorch.org/whl/cpu

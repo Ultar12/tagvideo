@@ -336,7 +336,21 @@ def novel_status():
         "modules": {"engine": "endpoint_ai", "novel": "novel_ai", "ai_chat": "ai_chat"},
         "rag_collections": list_collections(),
         "chat_memory": _chat_memory_status(),
+        "web_search": _web_search_status(),
     })
+
+
+def _web_search_status() -> dict:
+    try:
+        import web_search
+
+        return {
+            "enabled": web_search.search_enabled(),
+            "provider": web_search.configured_provider(),
+            "max_results": web_search.max_results(),
+        }
+    except Exception:  # noqa: BLE001
+        return {"enabled": False}
 
 
 def _chat_memory_status() -> dict:
@@ -452,14 +466,51 @@ def ai_chat():
                 {"role": "system",
                  "content": f"Relevant retrieved passages (use only if helpful):\n{passages}"},
             )
+        # Live web search (web_search.py): searched outside the model call
+        # and injected as cited context, so current/external facts are
+        # grounded even when Gemini's native search quota is exhausted.
+        # ``search`` payload flag: true = always, false = never, absent =
+        # auto (only when the prompt looks like it needs live facts).
+        web_results: list[dict] = []
+        search_flag = payload.get("search")
+        if search_flag is None:
+            search_explicit = None
+        elif search_flag is True or str(search_flag).lower() in {"1", "true", "yes"}:
+            search_explicit = True
+        elif search_flag is False or str(search_flag).lower() in {"0", "false", "no"}:
+            search_explicit = False
+        else:
+            search_explicit = None
+        if search_explicit is not False:
+            try:
+                import web_search as _web_search
+
+                if _web_search.should_search(
+                    cleaned[-1]["content"], explicit=search_explicit
+                ):
+                    web_results = _web_search.search_web(cleaned[-1]["content"])
+            except Exception as exc:  # noqa: BLE001 - search must never break chat
+                app.logger.warning("Web search skipped: %s", str(exc)[:200])
+                web_results = []
+        if web_results:
+            context_text = _web_search.format_search_context(
+                web_results, query=cleaned[-1]["content"]
+            )
+            cleaned.insert(
+                len(cleaned) - 1,
+                {"role": "system",
+                 "content": f"{context_text}\n\n{_web_search.SEARCH_CONTEXT_RULES}"},
+            )
         result = ai_chat_module.chat_structured(
-            cleaned, model=payload.get("model") or None, used_context=bool(hits)
+            cleaned, model=payload.get("model") or None,
+            used_context=bool(hits or web_results),
         )
         if memory_key:
             chat_memory.remember_turn(
                 memory_key, cleaned[-1]["content"], result.answer
             )
         return jsonify({**result.model_dump(), "context_chunks": hits,
+                        "web_results": web_results,
                         "memory_key": memory_key or None})
     except FileNotFoundError as exc:
         return jsonify({"error": str(exc)}), 404

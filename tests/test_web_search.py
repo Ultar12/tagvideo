@@ -1,0 +1,96 @@
+"""Offline tests for live web search grounding (web_search.py + /v1/ai/chat)."""
+import os
+import sys
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+os.environ.setdefault("RAG_EMBEDDER", "tfidf")
+os.environ.setdefault("VIDEO_JOBS_DIR", "/tmp/http_jobs_test")
+os.environ.setdefault("VIDEO_ENGINE_TOKEN", "testtoken")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import api_server  # noqa: E402
+import ai_chat as ai_chat_module  # noqa: E402
+import web_search  # noqa: E402
+from ai_chat import ChatReply  # noqa: E402
+
+HEADERS = {"Authorization": "Bearer testtoken"}
+
+
+def test_needs_search_heuristic():
+    assert web_search.needs_search("What is the latest news today?")
+    assert web_search.needs_search("Who won the match?")
+    assert not web_search.needs_search("hi")
+    assert not web_search.needs_search("Summarize this text")
+
+
+def test_should_search_modes():
+    assert web_search.should_search("anything", explicit=True)
+    assert not web_search.should_search("latest news today", explicit=False)
+    assert not web_search.should_search("latest news today", explicit=True, response_schema={})
+
+
+def test_search_web_parses_tavily(monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
+    web_search._reset_cache_for_tests()
+    fake = Mock()
+    fake.raise_for_status = Mock()
+    fake.json = Mock(return_value={"results": [
+        {"title": "Example", "url": "https://example.com/a", "content": "Body."},
+    ]})
+    with patch("web_search.requests.post", return_value=fake):
+        results = web_search.search_web("latest example news")
+    assert results == [{"title": "Example", "url": "https://example.com/a", "snippet": "Body."}]
+
+
+def test_search_failure_returns_empty(monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "duckduckgo")
+    web_search._reset_cache_for_tests()
+    with patch("web_search.requests.post", side_effect=RuntimeError("down")):
+        assert web_search.search_web("anything at all") == []
+
+
+def test_ai_chat_injects_web_context(monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "duckduckgo")
+    captured = {}
+
+    def fake_chat_structured(messages, model=None, used_context=False):
+        captured["messages"] = [dict(m) for m in messages]
+        captured["used_context"] = used_context
+        return ChatReply(answer="Grounded answer [1]", used_context=used_context)
+
+    results = [{"title": "News", "url": "https://example.com/a", "snippet": "Body text."}]
+    monkeypatch.setattr(ai_chat_module, "chat_structured", fake_chat_structured)
+    monkeypatch.setattr(web_search, "search_web", lambda q, count=None: results)
+    client = api_server.app.test_client()
+    resp = client.post("/v1/ai/chat", json={
+        "messages": [{"role": "user", "content": "What is the latest news?"}],
+        "search": True,
+    }, headers=HEADERS)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert body["web_results"] == results
+    contents = [m["content"] for m in captured["messages"]]
+    assert any("WEB SEARCH RESULTS" in c and "https://example.com/a" in c for c in contents)
+    # Last user message stays last (lost-in-the-middle guard).
+    assert captured["messages"][-1]["content"] == "What is the latest news?"
+    assert captured["used_context"] is True
+
+
+def test_ai_chat_search_false_skips_search(monkeypatch):
+    def fake_chat_structured(messages, model=None, used_context=False):
+        return ChatReply(answer="Plain answer", used_context=used_context)
+
+    monkeypatch.setattr(ai_chat_module, "chat_structured", fake_chat_structured)
+
+    def boom(query, count=None):  # pragma: no cover - must never run
+        raise AssertionError("search_web must not be called")
+
+    monkeypatch.setattr(web_search, "search_web", boom)
+    client = api_server.app.test_client()
+    resp = client.post("/v1/ai/chat", json={
+        "messages": [{"role": "user", "content": "What is the latest news?"}],
+        "search": False,
+    }, headers=HEADERS)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert resp.get_json()["web_results"] == []
