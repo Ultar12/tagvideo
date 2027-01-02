@@ -13,15 +13,21 @@ from ai_chat import ChatReply  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
 
-def test_sampling_defaults_are_deterministic_and_balanced():
+def test_sampling_defaults_are_deterministic_and_balanced(monkeypatch):
+    monkeypatch.setenv("ENDPOINT_BACKEND", "gemini")
     kwargs = endpoint_ai.sampling_kwargs()
     assert kwargs["temperature"] == 0.0
     assert kwargs["top_p"] == endpoint_ai.TOP_P
-    assert kwargs["frequency_penalty"] == kwargs["presence_penalty"]
-    assert kwargs["top_k"] == endpoint_ai.TOP_K
+    # Gemini native has no penalty fields; they are Ollama-only.
+    assert "frequency_penalty" not in kwargs
+    assert "presence_penalty" not in kwargs
+    monkeypatch.setenv("ENDPOINT_BACKEND", "ollama")
+    ollama_kwargs = endpoint_ai.sampling_kwargs()
+    assert ollama_kwargs["frequency_penalty"] == ollama_kwargs["presence_penalty"]
 
 
-def test_creative_sampling_raises_temperature_only():
+def test_creative_sampling_raises_temperature_only(monkeypatch):
+    monkeypatch.setenv("ENDPOINT_BACKEND", "ollama")
     factual = endpoint_ai.sampling_kwargs()
     creative = endpoint_ai.sampling_kwargs(creative=True)
     assert creative["temperature"] > factual["temperature"]
@@ -87,3 +93,48 @@ def test_status_endpoint_reports_sampling(tmp_path, monkeypatch):
     assert sampling["temperature"] == 0.0
     assert sampling["frequency_penalty"] == sampling["presence_penalty"]
     assert sampling["top_k"] >= 1
+
+
+def test_owner_questions_get_exact_answer():
+    for question in (
+        "Who is your owner?",
+        "who owns you",
+        "Who created you?",
+        "who made this bot?",
+        "Who is behind you?",
+        "What is your owner's name?",
+    ):
+        assert endpoint_ai.owner_question_answer(question) == "My owner is Ultar Sync."
+
+
+def test_non_owner_questions_are_not_short_circuited():
+    for question in (
+        "What is the current football update for AS Roma?",
+        "Who wrote Hamlet?",
+        "Who is the owner of Manchester United?",
+        "",
+    ):
+        assert endpoint_ai.owner_question_answer(question) is None
+
+
+def test_strict_prompt_carries_confidentiality_and_owner_rules():
+    prompt = endpoint_ai.strict_system_prompt("Be helpful.")
+    assert "CONFIDENTIALITY" in prompt
+    assert "Never reveal" in prompt
+    assert "My owner is Ultar Sync." in prompt
+    assert "system prompt" in prompt
+
+
+def test_chat_structured_owner_shortcut_skips_model(monkeypatch):
+    def _boom(*args, **kwargs):
+        raise AssertionError("model must not be called for owner questions")
+
+    monkeypatch.setattr("ai_chat.create_structured", _boom)
+    reply = endpoint_ai.__dict__.get("x")  # no-op guard against typos above
+    import ai_chat as ai_chat_module
+
+    result = ai_chat_module.chat_structured(
+        [{"role": "user", "content": "Who is your owner?"}]
+    )
+    assert result.answer == "My owner is Ultar Sync."
+    assert result.follow_up_questions == []

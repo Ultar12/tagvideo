@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field, field_validator
 
-from endpoint_ai import create_structured
+from endpoint_ai import create_structured, owner_question_answer
 
 __all__ = ["ChatReply", "chat_structured"]
 
@@ -55,6 +55,16 @@ def chat_structured(messages: list[dict], model: str | None = None,
     responsible for token-budgeting it (TG_TAG uses novel_context budgets;
     the endpoint also caps total characters as a safety net).
     """
+    # Direct owner questions get the exact configured answer with no model
+    # call, so chat history or injected text can never talk it out of it.
+    last_user = next(
+        (str(m.get("content") or "") for m in reversed(messages or [])
+         if isinstance(m, dict) and m.get("role") == "user"),
+        "",
+    )
+    _owner_answer = owner_question_answer(last_user)
+    if _owner_answer:
+        return ChatReply(answer=_owner_answer, follow_up_questions=[], used_context=False)
     reply = create_structured(ChatReply, messages, model=model)
     reply.used_context = bool(used_context)
     reply.follow_up_questions = (reply.follow_up_questions or [])[:3]
