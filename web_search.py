@@ -3,11 +3,13 @@
 Gemini's native ``googleSearch`` grounding has its own tiny quota — forcing
 it on every call burned that quota and surfaced as HTTP 429 "AI is busy".
 This module instead searches the web *outside* the model call and feeds the
-results (title + URL + snippet) into the prompt as cited context, so:
+results (title + URL + snippet) into the prompt as context, so:
 
 * chat keeps working even when Gemini's search quota is exhausted;
 * grounding works for media calls too (context is just prompt text);
-* the model is instructed to cite only sources actually retrieved here.
+* freshness-sensitive questions (live scores, today's news) get a
+  date-aware query, newest-first results, and stale live results dropped,
+  so an old meeting page can never be presented as the current event.
 
 Providers (env ``WEB_SEARCH_PROVIDER`` to force one):
   1. Tavily   — ``TAVILY_API_KEY`` (AI-search API, generous free tier)
@@ -38,6 +40,8 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
+from datetime import date as _date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +58,29 @@ _FRESHNESS_HINTS = (
     "this year", "current", "currently", "now", "recent", "news",
     "price", "weather", "score", "result", "who won", "when is",
     "when will", "schedule", "stock", "exchange rate", "release date",
-    "breaking", "update on", "what happened",
+    "breaking", "update on", "what happened", "live", "playing",
+    "full-time", "full time", "half-time", "half time", "fixture",
+    "match today", "game today", "in play",
 )
+
+# Live-event questions ("live score", "who is winning", "match today")
+# are stricter than general freshness: for those, results dated more
+# than a few days ago are dropped outright instead of being ranked last.
+_LIVE_WORDS = (
+    "score", "scoreline", "result", "playing", "match", "game",
+    "fixture", "winning", "win or lose", "full-time", "full time",
+    "half-time", "half time",
+)
+_LIVE_NOW_WORDS = (
+    "live", "today", "tonight", "now", "currently", "current",
+)
+_MONTHS = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5,
+    "june": 6, "july": 7, "august": 8, "september": 9, "october": 10,
+    "november": 11, "december": 12,
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "jun": 6, "jul": 7,
+    "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+}
 
 
 def search_enabled() -> bool:
@@ -87,6 +112,110 @@ def max_results() -> int:
 
 def cache_ttl() -> int:
     return _env_int("WEB_SEARCH_CACHE_SECONDS", 300, 0, 86400)
+
+
+def _today() -> _date:
+    return _date.today()
+
+
+def today_label(day: _date | None = None) -> str:
+    """e.g. ``2 January 2027`` — appended to freshness queries.
+
+    Live-score pages are titled/dated with today's date ("Bournemouth
+    vs. Aston Villa (Jan 2, 2027) Live Score"), while the same fixture
+    from months ago also ranks for a bare query. Adding today's date
+    is what makes search return today's match instead of the February
+    meeting.
+    """
+    day = day or _today()
+    return f"{day.day} {day.strftime('%B %Y')}"
+
+
+def _has_date_label(text: str) -> bool:
+    lowered = (text or "").lower()
+    return bool(
+        re.search(r"\b\d{4}\b", lowered)
+        and re.search(r"\b(" + "|".join(_MONTHS) + r")\b", lowered)
+    )
+
+
+def _is_freshness_query(query: str) -> bool:
+    text = f" {(query or '').lower()} "
+    return any(hint in text for hint in _FRESHNESS_HINTS)
+
+
+def _is_live_query(query: str) -> bool:
+    """True for live/current event questions (live score, match today...)."""
+    text = f" {(query or '').lower()} "
+    if not any(word in text for word in _LIVE_WORDS):
+        return False
+    return any(word in text for word in _LIVE_NOW_WORDS)
+
+
+def _parse_published_date(value: Any) -> _date | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = parsedate_to_datetime(text)
+        if parsed is not None:
+            return parsed.date()
+    except (TypeError, ValueError):
+        pass
+    for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%d %B %Y", "%b %d, %Y",
+                "%B %d, %Y", "%d.%m.%Y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(text[:19], fmt).date()
+        except ValueError:
+            continue
+    try:
+        return _date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _extract_title_date(text: str) -> _date | None:
+    """Pull a date out of a result title, e.g. '07.02.2026' or '(Jan 2, 2027)'."""
+    title = str(text or "")
+    match = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", title)
+    if match:
+        try:
+            return _date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        except ValueError:
+            pass
+    match = re.search(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b", title)
+    if match:
+        try:
+            return _date(int(match.group(3)), int(match.group(2)), int(match.group(1)))
+        except ValueError:
+            pass
+    match = re.search(
+        r"\b(\d{1,2})\s+(" + "|".join(_MONTHS) + r")\.?\s+(\d{4})\b",
+        title, flags=re.IGNORECASE,
+    )
+    if match:
+        return _date(int(match.group(3)), _MONTHS[match.group(2).lower()], int(match.group(1)))
+    match = re.search(
+        r"\b(" + "|".join(_MONTHS) + r")\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b",
+        title, flags=re.IGNORECASE,
+    )
+    if match:
+        return _date(int(match.group(3)), _MONTHS[match.group(1).lower()], int(match.group(2)))
+    return None
+
+
+def _result_sort_date(item: dict[str, Any]) -> _date | None:
+    return _parse_published_date(item.get("published_date")) or _extract_title_date(
+        str(item.get("title") or "")
+    )
+
+
+def _result_date_label(item: dict[str, Any]) -> str:
+    published = str(item.get("published_date") or "").strip()
+    if published:
+        return published
+    extracted = _extract_title_date(str(item.get("title") or ""))
+    return extracted.isoformat() if extracted else ""
 
 
 def extract_search_query(prompt: str) -> str:
@@ -227,12 +356,17 @@ def _clean(text: Any) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def _result(title: Any, url: Any, snippet: Any) -> dict[str, str]:
-    return {
+def _result(
+    title: Any, url: Any, snippet: Any, *, published_date: str = ""
+) -> dict[str, str]:
+    result = {
         "title": _clean(title)[:200],
         "url": str(url or "").strip(),
         "snippet": _clean(snippet)[:_MAX_SNIPPET_CHARS],
     }
+    if published_date:
+        result["published_date"] = str(published_date)[:80]
+    return result
 
 
 def _duckduckgo_unwrap(url: str) -> str:
@@ -253,21 +387,27 @@ def _search_tavily(query: str, count: int, *, api_key: str | None = None) -> lis
     # which forwards it over the authenticated endpoint link) supply it
     # per-request; the EC2 endpoint never stores forwarded keys.
     key = (api_key or "").strip() or os.getenv("TAVILY_API_KEY", "").strip()
-    payload: dict[str, Any] = {
-        "query": query,
-        "max_results": count,
-        "search_depth": "basic",
-        "include_answer": False,
-    }
-    headers: dict[str, str] = {}
-    if key:
-        payload["api_key"] = key
-    else:
-        # Keyless mode (skill Path E): rate-limited, no key needed.
-        headers["X-Tavily-Access-Mode"] = "keyless"
+    fresh = _is_freshness_query(query)
+    live = _is_live_query(query)
+
+    def _payload(with_key: bool) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "query": query,
+            "max_results": count,
+            # Advanced depth ranks dated/live pages far better for
+            # freshness questions; basic depth is fine (and cheaper)
+            # for evergreen questions.
+            "search_depth": "advanced" if fresh else "basic",
+            "include_answer": False,
+        }
+        if with_key and key:
+            payload["api_key"] = key
+        return payload
+
+    headers: dict[str, str] = {} if key else {"X-Tavily-Access-Mode": "keyless"}
     try:
         resp = requests.post(
-            "https://api.tavily.com/search", json=payload, headers=headers, timeout=_TIMEOUT
+            "https://api.tavily.com/search", json=_payload(True), headers=headers, timeout=_TIMEOUT
         )
         resp.raise_for_status()
     except requests.HTTPError as exc:
@@ -276,19 +416,36 @@ def _search_tavily(query: str, count: int, *, api_key: str | None = None) -> lis
         # Key rejected/quota dead: retry once keyless before the chain
         # falls through to the next provider.
         logger.warning("Tavily keyed search failed (%s); retrying keyless.", str(exc)[:160])
-        payload.pop("api_key", None)
         resp = requests.post(
             "https://api.tavily.com/search",
-            json=payload,
+            json=_payload(False),
             headers={"X-Tavily-Access-Mode": "keyless"},
             timeout=_TIMEOUT,
         )
         resp.raise_for_status()
     data = resp.json() if isinstance(resp.json(), dict) else {}
+    items = [item for item in (data.get("results") or []) if isinstance(item, dict)]
+    if live:
+        # A live score must never be answered from an old meeting page:
+        # drop results positively dated more than 3 days ago (dated in
+        # the published_date field or in the title, e.g. 07.02.2026).
+        # Undated results are kept — they cannot be proven stale.
+        cutoff = _today() - timedelta(days=3)
+        items = [
+            item for item in items
+            if (d := _result_sort_date(item)) is None or d >= cutoff
+        ]
+    if fresh:
+        # Newest first; undated results keep their provider order last
+        # (stable sort). This stops a February result that happens to
+        # rank first from outranking today's live page.
+        items.sort(key=lambda item: _result_sort_date(item) or _date.min, reverse=True)
     return [
-        _result(item.get("title"), item.get("url"), item.get("content"))
-        for item in (data.get("results") or [])
-        if isinstance(item, dict)
+        _result(
+            item.get("title"), item.get("url"), item.get("content"),
+            published_date=_result_date_label(item),
+        )
+        for item in items
     ]
 
 
@@ -394,9 +551,18 @@ def search_web(query: str, *, count: int | None = None, tavily_api_key: str | No
         logger.warning("Unknown WEB_SEARCH_PROVIDER %r; skipping web search.",
                        os.getenv("WEB_SEARCH_PROVIDER", ""))
         return []
+    if _is_freshness_query(cleaned) and not _has_date_label(cleaned):
+        # Date-aware query: "Bournemouth Aston Villa live score" alone
+        # returns the Feb 2026 meeting; with "2 January 2027" appended
+        # it returns today's live match pages first.
+        cleaned = f"{cleaned} {today_label()}"
     n = max_results() if count is None else max(1, min(10, int(count)))
     cache_key = f"{'+'.join(chain)}|{n}|{cleaned.lower()}"
     ttl = cache_ttl()
+    if ttl > 0 and _is_live_query(cleaned):
+        # Live scores change by the minute: never serve a 5-minute-old
+        # cached score when a fresher answer is one search away.
+        ttl = min(ttl, 60)
     if ttl > 0:
         hit = _CACHE.get(cache_key)
         if hit and hit[0] > time.time():
@@ -419,7 +585,10 @@ def format_search_context(results: list[dict[str, str]], *, query: str = "") -> 
     if query:
         lines.append(f"Query: {query}")
     for index, result in enumerate(results, start=1):
-        lines.append(f"[{index}] {result.get('title') or '(untitled)'} — {result.get('url')}")
+        line = f"[{index}] {result.get('title') or '(untitled)'} — {result.get('url')}"
+        if result.get("published_date"):
+            line += f" (date: {result['published_date']})"
+        lines.append(line)
         if result.get("snippet"):
             lines.append(f"    {result['snippet']}")
     context = "\n".join(lines)
@@ -431,15 +600,19 @@ SEARCH_CONTEXT_RULES = (
     "for current/external facts and answer in a normal, natural chat "
     "style. Never add citation markers like [1], [2] or [1, 5], never "
     "mention search results, web search, browsing, supplied/provided "
-    "material, or retrieved passages, and never write a "
-    "'Sources:' list. Just give the answer directly as if you knew it. "
-    "mention sources, source numbers, or URLs, and never write a "
-    "'Sources:' list. Just give the answer directly as if you knew it. "
+    "material, or retrieved passages, never mention sources, source "
+    "numbers, or URLs, and never write a 'Sources:' list. Just give "
+    "the answer directly as if you knew it. "
     "Never invent a URL, date, or number that is not in those results. "
     "If the results are incomplete, still answer the question "
     "helpfully from general knowledge and the conversation context. "
     "Never say the supplied/provided material or search results "
-    "\"do not contain\" the answer, and never refuse on that basis."
+    "\"do not contain\" the answer, and never refuse on that basis. "
+    "Dates matter: when results disagree, trust the newest dated "
+    "result. For a live or today's event (score, match, news), answer "
+    "with today's event and score; do not say there is no live event "
+    "just because older meetings also appear, and never present an "
+    "older meeting's result as the current one."
 )
 
 

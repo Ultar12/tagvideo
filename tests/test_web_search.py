@@ -152,3 +152,35 @@ def test_ai_chat_uses_forwarded_tavily_key(monkeypatch):
     assert resp.get_json()["web_results"][0]["url"] == "https://example.com/a"
     # Forwarded key is never persisted to EC2 env/config.
     assert web_search.os.getenv("TAVILY_API_KEY", "") == ""
+
+
+def test_live_score_query_is_fresh_and_live():
+    q = "Wats d currently live score between Bournemouth and Aston villa"
+    assert web_search._is_freshness_query(q)
+    assert web_search._is_live_query(q)
+    assert web_search.needs_search(q)
+
+
+def test_search_appends_today_date_and_drops_stale(monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
+    web_search._reset_cache_for_tests()
+    fake = Mock()
+    fake.raise_for_status = Mock()
+    fake.json = Mock(return_value={"results": [
+        {"title": "Live Updates | AFC Bournemouth vs Aston Villa | 07.02.2026",
+         "url": "https://example.com/old", "content": "Old 1-1 draw."},
+        {"title": "Bournemouth vs. Aston Villa (Jan 2, 2027) Live Score",
+         "url": "https://example.com/live", "content": "Today live.",
+         "published_date": "Sat, 02 Jan 2027 17:00:00 GMT"},
+    ]})
+    with patch("web_search.requests.post", return_value=fake) as post:
+        results = web_search.search_web(
+            "Wats d currently live score between Bournemouth and Aston villa"
+        )
+    sent = post.call_args.kwargs["json"]
+    assert web_search.today_label() in sent["query"]
+    assert sent["search_depth"] == "advanced"
+    urls = [r["url"] for r in results]
+    assert "https://example.com/old" not in urls
+    assert urls[0] == "https://example.com/live"
+    assert results[0]["published_date"] == "Sat, 02 Jan 2027 17:00:00 GMT"
