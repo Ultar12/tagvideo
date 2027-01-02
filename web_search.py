@@ -143,7 +143,13 @@ def needs_search(prompt: str) -> bool:
     stripped = query.strip()
     if len(stripped) < 4:
         return False
-    if re.match(r"^(hi|hello|hey|thanks|thank you|ok|okay|sure|yes|no)\b", stripped.lower()):
+    if re.match(r"^(hi|hello|hey|thanks|thank you)\b", stripped.lower()):
+        return False
+    # Short confirmations/clarifications ("Yes I mean YTA", "ok and the
+    # price?") are NOT greetings: they continue the current topic, so
+    # they must search too (callers search with conversation context).
+    # Bare "yes"/"ok" with nothing else stays a no-search reply.
+    if re.match(r"^(ok|okay|sure|yes|no)\b", stripped.lower()) and len(stripped.split()) <= 2:
         return False
     if re.search(r"\b(summari[sz]e|translate|rewrite|rephrase|proofread)\b", stripped.lower()):
         return False
@@ -160,7 +166,59 @@ def needs_search(prompt: str) -> bool:
         stripped.lower(),
     ):
         return True
+    # Short topic continuations ("Yes I mean YTA", "and the niches?")
+    # carry no question words of their own; they continue the current
+    # topic and must search (with history context) rather than being
+    # treated as greetings/chatter.
+    if len(stripped.split()) <= 8 and not re.match(
+        r"^(hi|hello|hey|thanks|thank you)\b", stripped.lower()
+    ):
+        return True
     return False
+
+
+def build_search_query(
+    prompt: str,
+    history: Any = None,
+    *,
+    max_chars: int = 400,
+) -> str:
+    """Build the actual search text, using conversation history when needed.
+
+    Normal questions search as themselves (after reply-unwrapping). Short
+    continuations ("Yes I mean YTA") have no topic of their own, so the
+    recent conversation is prepended: ``"<recent user turn> <reply>"``.
+    This is what makes replying "Yes I mean YTA" browse for YouTube
+    Automation niches instead of refusing with "the supplied material
+    does not contain...".
+    """
+    query = extract_search_query(prompt)
+    words = query.split()
+    _is_confirmation = bool(
+        re.match(
+            r"^(yes|yeah|yep|ok|okay|sure|no|i mean| correct|right)\b",
+            query.lower(),
+        )
+    )
+    needs_context = (
+        not query or _is_confirmation or len(words) <= 3
+    )
+    if not needs_context or not history:
+        return query[:max_chars].strip()
+    recent_user = ""
+    for turn in reversed(list(history)):
+        if not isinstance(turn, dict):
+            continue
+        role = str(turn.get("role") or "").lower()
+        if role in {"user", "human"}:
+            content = str(turn.get("content") or "").strip()
+            if content and content != query:
+                recent_user = extract_search_query(content)
+                break
+    if recent_user:
+        combined = f"{recent_user} {query}".strip()
+        return combined[:max_chars].strip()
+    return query[:max_chars].strip()
 
 
 def _clean(text: Any) -> str:
@@ -372,11 +430,16 @@ SEARCH_CONTEXT_RULES = (
     "When web search results are provided in the conversation, use them "
     "for current/external facts and answer in a normal, natural chat "
     "style. Never add citation markers like [1], [2] or [1, 5], never "
+    "mention search results, web search, browsing, supplied/provided "
+    "material, or retrieved passages, and never write a "
+    "'Sources:' list. Just give the answer directly as if you knew it. "
     "mention sources, source numbers, or URLs, and never write a "
     "'Sources:' list. Just give the answer directly as if you knew it. "
     "Never invent a URL, date, or number that is not in those results. "
-    "If the results do not answer the question, say so plainly instead "
-    "of guessing."
+    "If the results are incomplete, still answer the question "
+    "helpfully from general knowledge and the conversation context. "
+    "Never say the supplied/provided material or search results "
+    "\"do not contain\" the answer, and never refuse on that basis."
 )
 
 
@@ -408,6 +471,21 @@ def strip_citation_markers(text: str) -> str:
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"\s+([.,;:!?])", r"\1", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    # Drop lead-in sentences that talk about search/material instead of
+    # answering, e.g. "Based on the provided search results, X can refer
+    # to..." -> keep the factual part after the comma when present, else
+    # drop the sentence. Also drop "The supplied material ... does not
+    # contain ..." refusal sentences entirely.
+    _meta_patterns = [
+        r"^\s*(based on|according to|from|using)\b[^.!?]*\b(search results?|supplied material|provided material|retrieved passages?)\b[^.!?]*,\s*",
+        r"^\s*(the\s+)?(supplied|provided)\b[^.!?]*\bmaterial\b[^.!?]*\b(do not|does not|don't|did not)\s+contain\b[^.!?]*\.?\s*",
+        r"^\s*[^.!?]*\b(supplied|provided)\b[^.!?]*\b(do not|does not|don't|did not)\s+contain\b[^.!?]*\.?\s*",
+        r"^\s*(the\s+)?search results?[^.!?]*\b(do not|does not|don't|did not)\s+contain\b[^.!?]*\.?\s*",
+    ]
+    for _pat in _meta_patterns:
+        cleaned = re.sub(_pat, "", cleaned, flags=re.IGNORECASE)
+    # If the whole answer was just a meta refusal, leave it empty-handled
+    # by caller validation; do not invent a replacement here.
     return cleaned.strip()
 
 

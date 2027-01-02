@@ -493,8 +493,15 @@ def ai_chat():
                     # reuses the same key without separate EC2 config.
                     # Used only for this call; never stored or logged.
                     forwarded_key = str(payload.get("tavily_api_key") or "").strip() or None
+                    _history_for_search = [
+                        {"role": m.get("role"), "content": m.get("content")}
+                        for m in cleaned[:-1]
+                        if m.get("role") in {"user", "assistant"}
+                    ]
                     web_results = _web_search.search_web(
-                        _web_search.extract_search_query(cleaned[-1]["content"]),
+                        _web_search.build_search_query(
+                            cleaned[-1]["content"], _history_for_search
+                        ),
                         tavily_api_key=forwarded_key,
                     )
             except Exception as exc:  # noqa: BLE001 - search must never break chat

@@ -25,6 +25,10 @@ def test_needs_search_heuristic():
     # Normal advice questions must browse too (no freshness/wh words).
     assert web_search.needs_search("Best way to promote wall art for Europeans")
     assert web_search.needs_search("How to fix a phone screen that goes black")
+    # Short clarifications continue the topic and must search.
+    assert web_search.needs_search("Yes I mean YTA")
+    assert not web_search.needs_search("hi")
+    assert not web_search.needs_search("yes")
 
 
 def test_extract_search_query_uses_instruction_not_quote():
